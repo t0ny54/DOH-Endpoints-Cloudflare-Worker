@@ -391,18 +391,21 @@ test('strict validation checks whichever of expected ID or query is given, witho
 test('L1 cache expires entries and evicts the least-recently-used item', () => {
   const previousMax = dns.CONFIG.MAX_CACHE_ENTRIES;
   dns.CONFIG.MAX_CACHE_ENTRIES = 2;
-  dns.clearLocalCache();
-  dns.setCache('expired', new ArrayBuffer(0), 10, Date.now() - 11_000);
-  assert.equal(dns.getCache('expired'), null);
-  dns.setCache('a', new ArrayBuffer(1), 60);
-  dns.setCache('b', new ArrayBuffer(1), 60);
-  assert.ok(dns.getCache('a'));
-  dns.setCache('c', new ArrayBuffer(1), 60);
-  assert.ok(dns.getCache('a'));
-  assert.equal(dns.getCache('b'), null);
-  assert.ok(dns.getCache('c'));
-  dns.clearLocalCache();
-  dns.CONFIG.MAX_CACHE_ENTRIES = previousMax;
+  try {
+    dns.clearLocalCache();
+    dns.setCache('expired', new ArrayBuffer(0), 10, Date.now() - 11_000);
+    assert.equal(dns.getCache('expired'), null);
+    dns.setCache('a', new ArrayBuffer(1), 60);
+    dns.setCache('b', new ArrayBuffer(1), 60);
+    assert.ok(dns.getCache('a'));
+    dns.setCache('c', new ArrayBuffer(1), 60);
+    assert.ok(dns.getCache('a'));
+    assert.equal(dns.getCache('b'), null);
+    assert.ok(dns.getCache('c'));
+  } finally {
+    dns.clearLocalCache();
+    dns.CONFIG.MAX_CACHE_ENTRIES = previousMax;
+  }
 });
 test('HTTP errors and content-type failures are classified distinctly from DNS-invalid payloads', async () => {
   const realFetch = globalThis.fetch;
@@ -934,6 +937,34 @@ test('unknown record types stay opaque once their owner name and RDATA length ar
   assert.equal(answerAccepted(65280, [1, 2, 3]), true);
 });
 
+test('CAA tags are 1 to 15 octets (RFC 8659 section 4.1.1)', () => {
+  const caa = (tag) => [0, tag.length, ...Buffer.from(tag, 'ascii'), 0x62];
+  assert.equal(answerAccepted(257, caa('i')), true);
+  assert.equal(answerAccepted(257, caa('a'.repeat(15))), true);
+  assert.equal(answerAccepted(257, caa('')), false, 'an empty tag is rejected');
+  assert.equal(answerAccepted(257, caa('a'.repeat(16))), false, 'a 16-octet tag is rejected');
+});
+
+test('TXT RDATA must be one or more length-prefixed character-strings (RFC 1035 section 3.3.14)', () => {
+  const txt = (...strings) => strings.flatMap((s) => [s.length, ...Buffer.from(s, 'ascii')]);
+  assert.equal(answerAccepted(16, txt('v=spf1 -all')), true);
+  assert.equal(answerAccepted(16, [...txt('a'), ...txt('')]), true, 'an empty character-string is valid');
+  assert.equal(answerAccepted(16, []), false, 'RDATA with no character-string is rejected');
+  assert.equal(answerAccepted(16, [5, 0x61, 0x62]), false, 'a string longer than RDATA is rejected');
+});
+
+test('OPT RDATA must be a sequence of complete options (RFC 6891 section 6.1.2)', () => {
+  const query = buildQuery(0x5252);
+  const withOpt = (rdata) => {
+    const opt = [0x00, 0x00, 0x29, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, rdata.length >> 8, rdata.length & 0xff, ...rdata];
+    return dns.validateDNSResponse(buildResponse(query, { additional: [opt] }).buffer, 0x5252, query).ok;
+  };
+  assert.equal(withOpt([]), true);
+  assert.equal(withOpt([0x00, 0x0c, 0x00, 0x02, 0x01, 0x02]), true, 'one complete option');
+  assert.equal(withOpt([0x00, 0x0c, 0x00, 0x09, 0x01, 0x02]), false, 'an option length that overruns RDATA is rejected');
+  assert.equal(withOpt([0x00, 0x0c, 0x00, 0x02, 0x01, 0x02, 0x00, 0x0c, 0x00]), false, 'a partial option header is rejected');
+});
+
 test('skipDNSName rejects a name cut off before its terminator and reserved label-length bits', () => {
   assert.equal(dns.skipDNSName(Uint8Array.from([1, 0x61]), 0), -1);
   assert.equal(dns.skipDNSName(Uint8Array.from([5, 0x61]), 0), -1);
@@ -995,6 +1026,13 @@ test('a NOERROR answer with records and no SOA ignores authority NS TTLs (positi
   // NODATA without an SOA record cannot be negatively cached, whatever its authority TTLs are.
   const nodataNoSoa = buildResponse(query, { authority: [nsAuthority] });
   assert.equal(cacheTTL(nodataNoSoa.buffer), 0);
+});
+
+test('a top-bit TTL on an additional-section record is output as 0 but does not stop the answer being cached', () => {
+  const query = buildQuery(7);
+  const glue = aRecord('5.6.7.8', 0xffffffff);
+  const response = buildResponse(query, { answers: [aRecord('1.2.3.4', 300)], additional: [glue] });
+  assert.equal(cacheTTL(response.buffer), 300);
 });
 
 test('a NOERROR answer that also carries an SOA is capped by the SOA negative TTL', () => {

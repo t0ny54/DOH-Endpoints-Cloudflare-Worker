@@ -1,27 +1,21 @@
 # Changelog
 
-## 0.4.52
+## 0.4.54
 
 ### Fixed
 
-- **A stalled Cache API lookup could hold a request indefinitely.** The L2 read (`caches.default.match()` and the body read) had no time limit. A lookup that threw already fell through to upstream resolution, but one that never settled blocked the cold request until the platform stopped it, contrary to the documented fall-through behavior. Each L2 read is now bounded by `CONFIG.EDGE_CACHE_LOOKUP_TIMEOUT_MS` (250 ms). A lookup that exceeds it is abandoned and the query resolves upstream. A regression test covers it in `integration.mjs`.
+- **README overstated the RFC 2181 top-bit TTL rule.** It said any answer carrying such a TTL was not cached. The code, and its tests, apply the rule to answer-section records and to the authority section of an answer that carries an SOA record. An additional-section record such as glue is returned with TTL 0, but it does not stop the answer being cached. The README now describes the rule the code implements. Runtime behavior is unchanged.
+- **Dashboard heading hierarchy skipped a level.** The page went from `h1` straight to `h3` and `h4`, which assistive technology reports as broken structure. The section titles are now `h2`, and the heading reset rule was updated to match. Visual styling is unchanged.
 
 ### Changed
 
-- `README.md`: documents that the L1 byte budget counts response bytes only. Each L1 entry's key (at most 4 KiB) sits outside the 8 MiB count, so the worst case adds about 2 MiB.
+- `Worker.js`: every DNS header offset now uses `DNS_HEADER_BYTES` instead of ten separate literal `12` values. The values are unchanged.
+- Version 0.4.54 in `package.json`, both version fields of `package-lock.json`, `Worker.js`, the README and this file.
 
-### Review (latest pass, no code changes)
+### Tests
 
-- Read every project file in full: `Worker.js`, `test.mjs`, `integration.mjs`, `dashboard-browser.mjs`, `wrangler-smoke.mjs`, `README.md`, `CHANGELOG.md`, `package.json`, `wrangler.toml`, `.gitignore`, `LICENSE`. `package-lock.json` was checked entry by entry (91 packages: every `resolved` URL is on registry.npmjs.org, every entry has an `integrity` hash, and every required dependency resolves) rather than read as text.
-- Dead code: a scripted scan of all 101 top-level declarations in `Worker.js` and all 24 `CONFIG` keys found nothing unused. Every `__internals` export is used by a test.
-- Bugs: none reproduced. Beyond the existing suites, a 200,000-case mutation fuzz of `parseDNSQuestion`, `validateDNSResponse` and `patchDNSResponseForAge` produced no exceptions and no length-changing output. A compressed QNAME in a client query is rejected with `400` (the compression context refuses any pointer at or after offset 12), so it cannot reach the cache keys or the upstreams.
-- Conflicts: none. The README's TTL, limit, timeout, scoring and header claims match the code and the tests. The version is `0.4.52` in `package.json`, `package-lock.json` (both fields), `Worker.js`, the README and this file.
-- Optimization: none applied. The hot paths are already single-pass (one normalization per request, one validation pass per cold response, and record-boundary-only aging on cache hits), and the remaining costs are far below network latency and the Workers CPU budget. Changing working code would add risk without a measurable gain.
-- Documentation: `README.md` was checked claim by claim and needed no change.
-
-### Verified
-
-- Unit suite (`node --test test.mjs`): 66 of 66 passing on Node 22.23.5, rerun in this pass.
-- Integration suite (`node integration.mjs`): passing, rerun in this pass.
-- Not run in this pass: `npm run test:dashboard` (needs Playwright and Chromium) and `npm run test:wrangler` (needs the local Wrangler install). The network is disabled here, so `npm install` was not possible.
-- Version 0.4.52 is unchanged, because no code changed.
+- `test.mjs`: new regression test confirming that a top-bit TTL on an additional-section record does not prevent caching.
+- `test.mjs`: the L1 eviction test now restores `MAX_CACHE_ENTRIES` in a `finally` block, so a failing assertion can no longer leak its setting into later tests.
+- Unit suite (`node --test test.mjs`): 70 of 70 passing on Node 22.23.5.
+- Integration suite (`node integration.mjs`): passing, including the version-consistency check across `package.json`, the lockfile and `/health`.
+- Not run in this release: `npm run test:dashboard` (Playwright is not installed and the network is unavailable) and `npm run test:wrangler` (Wrangler is not installed). Run both before deploying.

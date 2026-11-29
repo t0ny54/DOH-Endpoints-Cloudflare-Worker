@@ -1,4 +1,4 @@
-const VERSION = '0.4.52';
+const VERSION = '0.4.54';
 const MAX_DNS_MESSAGE_BYTES = 4096;
 const DNS_HEADER_BYTES = 12;
 const DNS_TOO_SHORT = 'DNS message too short';
@@ -362,7 +362,7 @@ function parseDNSQuestion(bytes) {
     return { ok: false, error: 'Invalid DNS query section counts' };
   }
   const nameContext = createDNSNameContext();
-  const questionEnd = skipDNSName(bytes, 12, nameContext);
+  const questionEnd = skipDNSName(bytes, DNS_HEADER_BYTES, nameContext);
   if (questionEnd < 0 || questionEnd + 4 > bytes.length) {
     return { ok: false, error: 'Incomplete DNS question' };
   }
@@ -552,7 +552,7 @@ function validateDNSResponse(responseBuffer, expectedID, queryBytes) {
   const strict = expectedID !== null || queryBytes !== null;
   const checkID = expectedID !== null;
   const checkQuestion = queryBytes !== null;
-  if (bytes.length < 12) {
+  if (bytes.length < DNS_HEADER_BYTES) {
     return { ok: false, error: 'Upstream returned short DNS response', rcode: 0, cacheTTL: 0 };
   }
   const id = (bytes[0] << 8) | bytes[1];
@@ -575,7 +575,7 @@ function validateDNSResponse(responseBuffer, expectedID, queryBytes) {
     return { ok: false, error: 'Unexpected question count in upstream response', rcode, cacheTTL: 0 };
   }
   const nameContext = createDNSNameContext();
-  let offset = 12;
+  let offset = DNS_HEADER_BYTES;
   for (let i = 0; i < qdcount; i++) {
     offset = skipDNSName(bytes, offset, nameContext);
     if (offset < 0 || offset + 4 > bytes.length) {
@@ -661,7 +661,7 @@ function skipDNSName(bytes, offset, context = null) {
       if (pos + 1 >= bytes.length) return -1;
       const pointer = ((len & 0x3f) << 8) | bytes[pos + 1];
       if (pointer >= pos) return -1;
-      if (context && (pointer < 12 || !context.nameOffsets.has(pointer))) return -1;
+      if (context && (pointer < DNS_HEADER_BYTES || !context.nameOffsets.has(pointer))) return -1;
       // A compression pointer is itself the start of a prior name suffix and may
       // legally be the target of a later pointer. Mark it after validating its target.
       if (context) context.nameOffsets.add(pos);
@@ -681,10 +681,10 @@ function skipDNSName(bytes, offset, context = null) {
   return -1;
 }
 function questionMatchesQuery(responseBytes, responseNameEnd, queryBytes) {
-  const queryNameEnd = skipDNSName(queryBytes, 12);
+  const queryNameEnd = skipDNSName(queryBytes, DNS_HEADER_BYTES);
   if (queryNameEnd < 0 || queryNameEnd !== responseNameEnd) return false;
   if (queryNameEnd + 4 > queryBytes.length || responseNameEnd + 4 > responseBytes.length) return false;
-  for (let i = 12; i < responseNameEnd; i++) {
+  for (let i = DNS_HEADER_BYTES; i < responseNameEnd; i++) {
     let r = responseBytes[i];
     let q = queryBytes[i];
     if (r >= 65 && r <= 90) r += 32;
@@ -720,7 +720,7 @@ function penalize(node, amount, error, countFailure = true) {
   node.score = clamp(node.score - amount, CONFIG.SCORE_MIN, CONFIG.SCORE_MAX);
 }
 function normalizeUncompressedQuestionName(bytes) {
-  let offset = 12;
+  let offset = DNS_HEADER_BYTES;
   while (offset < bytes.length) {
     const len = bytes[offset];
     if (len === 0) return;
@@ -938,11 +938,28 @@ function validateRData(bytes, type, rrClass, rdataOffset, rdEnd, context) {
   }
   if (type === 257) {
     if (rdataOffset + 2 > rdEnd) return false;
+    // RFC 8659 section 4.1.1: the tag is 1 to 15 octets long.
     const tagLength = bytes[rdataOffset + 1];
-    return rdataOffset + 2 + tagLength <= rdEnd;
+    return tagLength >= 1 && tagLength <= 15 && rdataOffset + 2 + tagLength <= rdEnd;
   }
   if (type === 52 || type === 53) {
     return rdEnd - rdataOffset >= 3;
+  }
+  if (type === 16) {
+    // RFC 1035 section 3.3.14: one or more character-strings, each a length octet followed by that many octets.
+    if (rdataOffset >= rdEnd) return false;
+    let pos = rdataOffset;
+    while (pos < rdEnd) pos += 1 + bytes[pos];
+    return pos === rdEnd;
+  }
+  if (type === 41) {
+    // RFC 6891 section 6.1.2: RDATA is a sequence of options, each a 2-byte code, a 2-byte length and that many octets.
+    let pos = rdataOffset;
+    while (pos < rdEnd) {
+      if (pos + 4 > rdEnd) return false;
+      pos += 4 + ((bytes[pos + 2] << 8) | bytes[pos + 3]);
+    }
+    return pos === rdEnd;
   }
   return true;
 }
@@ -974,7 +991,7 @@ function writeUint32(bytes, offset, value) {
 function restoreQuestionCase(target, query) {
   const lower = (v) => (v >= 65 && v <= 90 ? v + 32 : v);
   const maxLen = Math.min(query.length, target.length);
-  let offset = 12;
+  let offset = DNS_HEADER_BYTES;
   while (offset < maxLen) {
     const len = query[offset];
     if (len === 0) return;
@@ -993,7 +1010,7 @@ function restoreQuestionCase(target, query) {
 // name-offset set, which matters because it runs on every cache hit.
 function patchDNSResponseForAge(responseBuffer, queryID, ageSeconds, queryBytes) {
   const copy = new Uint8Array(responseBuffer).slice();
-  if (copy.length < 12) return copy.buffer;
+  if (copy.length < DNS_HEADER_BYTES) return copy.buffer;
   copy[0] = (queryID >> 8) & 0xff;
   copy[1] = queryID & 0xff;
   if (queryBytes) restoreQuestionCase(copy, queryBytes);
@@ -1003,7 +1020,7 @@ function patchDNSResponseForAge(responseBuffer, queryID, ageSeconds, queryBytes)
   const ancount = (copy[6] << 8) | copy[7];
   const nscount = (copy[8] << 8) | copy[9];
   const arcount = (copy[10] << 8) | copy[11];
-  let offset = 12;
+  let offset = DNS_HEADER_BYTES;
   for (let i = 0; i < qdcount; i++) {
     offset = skipDNSName(copy, offset);
     if (offset < 0 || offset + 4 > copy.length) return copy.buffer;
@@ -1305,7 +1322,7 @@ body{margin:0;min-height:100vh;padding:1rem;background:#020617;color:#cbd5e1;fon
 body.lang-fa{direction:rtl}
 button,input{font:inherit;color:inherit;margin:0;background:none}
 button{cursor:pointer}
-h1,h3,h4,p{margin:0}
+h1,h2,p{margin:0}
 b{font-weight:700}
 code{color:#22d3ee;background:#000;padding:3px 7px;border-radius:6px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 a{color:inherit;text-decoration:none}
@@ -1578,22 +1595,22 @@ function buildUIHtml(origin) {
             </nav>
             <section class="panels">
                 <div id="chrome" class="glass panel" role="tabpanel" aria-labelledby="btnC">
-                    <h3 id="cH" class="panel-title t-cyan">${escapeHtml(en.cH)}</h3>
+                    <h2 id="cH" class="panel-title t-cyan">${escapeHtml(en.cH)}</h2>
                     <div id="cL" class="body-text stack">${en.cL}</div>
                 </div>
                 <div id="firefox" class="glass panel" role="tabpanel" aria-labelledby="btnF" hidden>
-                    <h3 id="fH" class="panel-title t-emerald">${escapeHtml(en.fH)}</h3>
+                    <h2 id="fH" class="panel-title t-emerald">${escapeHtml(en.fH)}</h2>
                     <div id="fL" class="body-text stack">${en.fL}</div>
                 </div>
                 <div id="mobile" class="glass panel" role="tabpanel" aria-labelledby="btnM" hidden>
-                    <h3 id="mH" class="panel-title t-teal">${escapeHtml(en.mH)}</h3>
+                    <h2 id="mH" class="panel-title t-teal">${escapeHtml(en.mH)}</h2>
                     <p id="mD" class="panel-desc">${escapeHtml(en.mD)}</p>
                     <div id="mL" class="body-text stack">${en.mL}</div>
                 </div>
             </section>
         </div>
         <div class="glass card-why">
-            <h4 class="why-title">⭐ <span id="whyH">${escapeHtml(en.whyH)}</span></h4>
+            <h2 class="why-title">⭐ <span id="whyH">${escapeHtml(en.whyH)}</span></h2>
             <div id="whyT" class="why-body stack">${en.whyT}</div>
         </div>
         <footer class="footer">
