@@ -1,9 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { __internals as dns } from './Worker.js';
-// Cache keys are derived exactly as production derives them: normalize once, then key.
-const localKey = (packet) => dns.localKeyFromNormalized(dns.normalizeQueryForKey(packet));
-const edgeKey = (packet) => dns.edgeKeyFromNormalized(dns.normalizeQueryForKey(packet));
+import { buildQuery, encodeName, localKey, edgeKey } from './test-helpers.mjs';
 function makeNode(url) {
   return {
     url,
@@ -16,25 +14,6 @@ function makeNode(url) {
     lastError: null,
     lastErrorKind: null
   };
-}
-function encodeName(name) {
-  if (!name) return [0];
-  const out = [];
-  for (const label of name.split('.')) {
-    out.push(label.length, ...Buffer.from(label, 'ascii'));
-  }
-  out.push(0);
-  return out;
-}
-function buildQuery(id, name = 'example.com', qtype = 1, qclass = 1, extra = []) {
-  return Uint8Array.from([
-    id >> 8, id & 0xff, 0x00, 0x00,
-    0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
-    0x00, extra.length ? 0x01 : 0x00,
-    ...encodeName(name),
-    qtype >> 8, qtype & 0xff, qclass >> 8, qclass & 0xff,
-    ...extra
-  ]);
 }
 function optRecord() {
   return [0x00, 0x00, 0x29, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
@@ -1107,14 +1086,13 @@ test('setCache keeps stored bytes within MAX_CACHE_BYTES, evicts LRU, and never 
     assert.equal(dns.APP_STATE.cacheBytes, 80, 'an expired entry releases its bytes');
   } finally {
     dns.clearLocalCache();
-    dns.APP_STATE.cacheBytes = 0;
     dns.CONFIG.MAX_CACHE_BYTES = previousBytes;
     dns.CONFIG.MAX_CACHE_ENTRIES = previousEntries;
   }
 });
 
-// Regression tests for the 0.4.50 changes: the counter stays in step with the cache, and the faster
-// base64url decoder returns exactly the bytes the reference decoder returns.
+// Regression tests: the byte counter stays in step with the cache, and the optimized base64url
+// decoder returns exactly the bytes the reference decoder returns.
 
 test('clearLocalCache empties the L1 cache and resets its byte counter together', () => {
   dns.clearLocalCache();

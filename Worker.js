@@ -1,4 +1,4 @@
-const VERSION = '0.4.54';
+const VERSION = '0.4.57';
 const MAX_DNS_MESSAGE_BYTES = 4096;
 const DNS_HEADER_BYTES = 12;
 const DNS_TOO_SHORT = 'DNS message too short';
@@ -544,7 +544,7 @@ function isDNSMessageContentType(value) {
 // non-null queryBytes requires the question to match the query on the wire. Strict mode also
 // requires exactly one question and rejects trailing bytes. Lenient mode (both null) only walks
 // the wire format without checking the ID or question; the unit tests use it to exercise the TTL
-// rules in isolation. Every production caller (relay() and getEdgeCache()) passes both an expected
+// rules in isolation. Every production caller (relay() and lookupEdgeCache()) passes both an expected
 // ID and the query, so production always runs strict. relay() analyses each upstream packet in
 // this one pass, and the cache TTL it computes is reused for the cache writes.
 function validateDNSResponse(responseBuffer, expectedID, queryBytes) {
@@ -1383,6 +1383,7 @@ button:focus-visible,a:focus-visible{outline:2px solid #22d3ee;outline-offset:2p
 .footer-links{display:flex;gap:2.5rem;font-size:10px;font-weight:700;text-transform:uppercase}
 .footer-links a:hover{color:#22d3ee}
 @keyframes fadeInUp{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:translateY(0)}}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important}}
 `;
 
 // Serialises a value as JSON that is safe inside an inline <script>. Only "</" (which could close

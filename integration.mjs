@@ -1,19 +1,12 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import worker, { __internals as dns } from './Worker.js';
-const localKey = (packet) => dns.localKeyFromNormalized(dns.normalizeQueryForKey(packet));
-const edgeKey = (packet) => dns.edgeKeyFromNormalized(dns.normalizeQueryForKey(packet));
+import { buildQuery as query, localKey, edgeKey } from './test-helpers.mjs';
 const PKG_VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
 // package-lock.json repeats the version at the top level and on its root package entry; a release must bump both.
 const LOCK = JSON.parse(readFileSync(new URL('./package-lock.json', import.meta.url), 'utf8'));
 assert.equal(LOCK.version, PKG_VERSION, 'package-lock.json top-level version must match package.json');
 assert.equal(LOCK.packages[''].version, PKG_VERSION, 'package-lock.json root package version must match package.json');
-function encodeName(name) {
-  return [...name.split('.').flatMap(x => [x.length, ...Buffer.from(x)]), 0];
-}
-function query(id, name='example.com', type=1, cls=1) {
-  return Uint8Array.from([id>>8,id&255,0,0,0,1,0,0,0,0,0,0,...encodeName(name),type>>8,type&255,cls>>8,cls&255]);
-}
 // A valid query padded to an exact size with an EDNS OPT record (RFC 7830 padding option).
 function paddedQuery(id, name, total) {
   const base = [...query(id, name)];
