@@ -1,4 +1,4 @@
-const VERSION = '0.4.57';
+const VERSION = '0.4.58';
 const MAX_DNS_MESSAGE_BYTES = 4096;
 const DNS_HEADER_BYTES = 12;
 const DNS_TOO_SHORT = 'DNS message too short';
@@ -404,7 +404,6 @@ async function resolveWithParallelRace(nodes, packet, expectedID) {
       if (nxdomain) {
         const remainingMs = nxdomainDeadline - Date.now();
         if (remainingMs <= 0) break;
-        clearGrace();
         const grace = new Promise((resolve) => { graceTimer = setTimeout(resolve, remainingMs); });
         result = await Promise.race([...active.values(), grace]);
         clearGrace();

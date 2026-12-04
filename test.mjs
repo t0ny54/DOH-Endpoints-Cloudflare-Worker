@@ -1104,7 +1104,7 @@ test('clearLocalCache empties the L1 cache and resets its byte counter together'
   assert.equal(dns.APP_STATE.cacheBytes, 0, 'clearing must release the byte budget too');
 });
 
-test('decodeBase64Url returns the same bytes as the reference decoder for every length up to 4096 bytes', () => {
+test('decodeBase64Url round-trips the original bytes exactly for every length up to 4096 bytes', () => {
   for (let length = 1; length <= 4096; length++) {
     const bytes = seededBytes(length * 31 + 5, length);
     const encoded = Buffer.from(bytes).toString('base64url');
