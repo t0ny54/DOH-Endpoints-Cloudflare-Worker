@@ -1,4 +1,4 @@
-const VERSION = '0.4.58';
+const VERSION = '0.4.59';
 const MAX_DNS_MESSAGE_BYTES = 4096;
 const DNS_HEADER_BYTES = 12;
 const DNS_TOO_SHORT = 'DNS message too short';
@@ -1401,8 +1401,8 @@ const DASHBOARD_I18N = {
         fH: 'Setup for Firefox', fL: '<p>1. Open Firefox <code>Settings</code> and scroll down to <b>Network Settings</b>.</p><p>2. Click <b>Settings...</b> and check <b>"Enable DNS over HTTPS"</b> at the bottom.</p><p>3. Set provider to <b>Custom</b> and paste your unique URL.</p><p>4. Select <b>"Max Protection"</b> for stronger browser-level DNS privacy.</p>',
         mH: 'Android / iOS Logic', mD: 'This resolver is a DoH (HTTPS-based) service, which modern phones handle differently than system-wide settings.',
         mL: '<p><b>A) For Mobile Browsers:</b> Open Browser settings (Chrome/Firefox/Edge) on your phone and follow the desktop steps. <b>This is the best and fastest way.</b></p><p><b>B) For System-wide Apps:</b> We recommend using <b>RethinkDNS</b> or <b>Intra</b> apps. In these apps, set the DNS type to DoH and provide your unique DoH endpoint link.</p>',
-        whyH: 'Why ONLY Browser-level DoH? (Crucial Tip)',
-        whyT: '<p>Most operating systems (Windows settings, Android "Private DNS", or Apple Profiles) natively expect <b>DNS-over-TLS (DoT)</b> which runs on Port 853. Since this worker is built on <code>https://</code> and Port 443, it is not directly usable in these native settings.</p><p><b>The Issue:</b> You <u>cannot</u> paste an <code>https://</code> link into many native DNS settings. It will usually result in an "Invalid Hostname" error. Systems there expect a hostname or DoT endpoint, not a full HTTPS resolver URL.</p><p><b>The Solution:</b> Browsers (Chrome, Edge, Firefox) have their own independent DoH clients. They are compatible with Port 443 workers and provide browser-level encrypted DNS. DoH is therefore best configured directly in the browser.</p>',
+        whyH: 'Why Browser-level DoH First? (Crucial Tip)',
+        whyT: '<p>Browsers (Chrome, Edge, Firefox) have their own built-in DoH clients. They work with this Port 443 endpoint, so browser setup is the simplest and most reliable route.</p><p><b>System-wide settings vary:</b> the Private DNS option on Android expects a DoT hostname on Port 853, not an <code>https://</code> URL. Windows 11 and Apple devices can also use DoH, through a DoH template or a configuration profile, but those setups are more advanced.</p>',
         curL: 'ENGLISH'
     },
     fa: {
@@ -1410,10 +1410,10 @@ const DASHBOARD_I18N = {
         urlL: 'آدرس مستقیم سرور شما (DoH)', cpT: 'کپی آدرس هوشمند', copied: 'لینک کپی شد!', tabC: 'خانواده کروم', tabF: 'فایرفاکس', tabM: 'اندروید / آیفون',
         cH: 'تنظیمات در کروم، اج و بریو', cL: '<p>۱. در تنظیمات مرورگر کلمه DNS را جستجو کنید.</p><p>۲. وارد بخش Security شوید.</p><p>۳. گزینه «Use Secure DNS» را انتخاب کنید.</p><p>۴. آدرس سرور را در فیلد Custom وارد کنید.</p><p>۵. با جستجوی یک سایت محدود، نتیجه را تست کنید.</p>',
         fH: 'تنظیمات در مرورگر فایرفاکس', fL: '<p>۱. در فایرفاکس وارد Settings شوید و DNS over HTTPS را جستجو کنید.</p><p>۲. گزینه Custom را انتخاب کنید.</p><p>۳. URL سرویس DoH را وارد کنید.</p><p>۴. برای حداکثر محافظت، گزینه Max Protection را فعال کنید.</p>',
-        mH: 'استراتژی راه‌اندازی در موبایل', mD: 'گوشی‌ها معمولاً در تنظیمات سیستمی به دنبال hostname برای DoT هستند؛ برای این سرویس DoH، بهترین روش در مرورگر است:',
+        mH: 'استراتژی راه‌اندازی در موبایل', mD: 'اندروید برای Private DNS معمولاً hostname از نوع DoT می‌خواهد؛ برای این سرویس DoH، بهترین روش در مرورگر است:',
         mL: '<p><b>داخل مرورگر:</b> بهترین راه تنظیم مستقیم در بخش Secure DNS کروم یا فایرفاکس است.</p><p><b>برای اپ‌ها:</b> از اپ‌های <b>Intra</b> یا <b>RethinkDNS</b> کمک بگیرید و نوع DNS را DoH تنظیم کنید.</p>',
-        whyH: 'چرا معمولاً فقط در مرورگر؟',
-        whyT: '<p>بسیاری از تنظیمات سیستمی ویندوز یا اندروید، معمولاً <b>DoT (پورت ۸۵۳)</b> یا فرمت hostname را می‌خواهند و URL کامل HTTPS را نمی‌پذیرند.</p><p>این سرویس برای مرورگرها و Port 443 طراحی شده است و بهترین مکان استفاده از آن در داخل مرورگر است.</p>',
+        whyH: 'چرا ابتدا در مرورگر؟',
+        whyT: '<p>مرورگرهای Chrome، Edge و Firefox کلاینت DoH داخلی دارند و با این آدرس روی Port 443 کار می‌کنند؛ بنابراین ساده‌ترین و مطمئن‌ترین راه، تنظیم در مرورگر است.</p><p><b>تنظیمات سیستمی فرق دارند:</b> گزینه Private DNS در اندروید معمولاً hostname از نوع DoT روی پورت ۸۵۳ می‌خواهد و آدرس کامل https:// را نمی‌پذیرد. ویندوز ۱۱ و دستگاه‌های اپل هم می‌توانند از DoH استفاده کنند، اما با قالب DoH یا پروفایل تنظیمات، که روش‌های پیشرفته‌تری هستند.</p>',
         curL: 'فارسی (FA)'
     },
     zh: {
@@ -1421,10 +1421,10 @@ const DASHBOARD_I18N = {
         urlL: 'DoH 配置终端', cpT: '复制配置地址', copied: '已复制!', tabC: 'Chromium 引擎', tabF: 'Firefox 火狐', tabM: '安卓与 iOS',
         cH: 'Chromium 浏览器设置', cL: '<p>1. 进入浏览器“设置”，搜索“安全 DNS”。</p><p>2. 进入“使用安全 DNS”选项。</p><p>3. 选择“自定义 (Custom)”。</p><p>4. 把当前 Worker 的 URL 粘贴进去。</p><p>5. 访问被拦截的网站做功能验证。</p>',
         fH: '火狐浏览器配置指南', fL: '<p>1. 在火狐“设置”中搜索 DNS over HTTPS。</p><p>2. 选择“自定义提供商”。</p><p>3. 输入 DoH 服务地址。</p><p>4. 选择“Max Protection”提升增强隐私。</p>',
-        mH: '移动端解析说明', mD: '移动操作系统通常默认系统级 DoT 格式；若要使用此 DoH 服务器:',
+        mH: '移动端解析说明', mD: '安卓的 Private DNS 通常需要 DoT 主机名；若要使用此 DoH 服务器，请参考以下方式:',
         mL: '<p><b>浏览器设置:</b> 直接在安卓或苹果手机的浏览器中配置最稳定。</p><p><b>应用设置:</b> 推荐使用 <b>Intra</b> 或 <b>RethinkDNS</b>，并将 DNS 类型切换为 DoH。</p>',
-        whyH: '为什么通常建议在浏览器配置?',
-        whyT: '<p>Windows 或安卓系统的 Private DNS 设置项通常需要 <b>DoT / 853 端口</b> 或主机名格式，而不一定接受完整 HTTPS URL。</p><p>本项目基于 <b>Port 443</b> 的 Worker 架构，因此浏览器端配置最符合实际运行方式。</p>',
+        whyH: '为什么建议先在浏览器配置?',
+        whyT: '<p>Chromium 系列浏览器和 Firefox 内置了自己的 DoH 客户端，可直接使用本项目基于 <b>Port 443</b> 的地址，因此浏览器端配置最简单、最可靠。</p><p><b>系统级设置各不相同:</b> 安卓的 Private DNS 选项需要 <b>DoT / 853 端口</b> 的主机名，而不接受完整 HTTPS 地址。Windows 11 与苹果设备也能通过 DoH 模板或描述文件使用 DoH，但设置较为复杂。</p>',
         curL: '简体中文'
     }
 };

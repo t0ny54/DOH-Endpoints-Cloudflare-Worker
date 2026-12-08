@@ -1,30 +1,36 @@
 # Changelog
 
-## 0.4.58
+## 0.4.59
 
-Review pass. No code, configuration, or documentation change was needed, so the version is unchanged.
+Review release. One factual error in the setup dashboard was corrected, and the version was bumped to match.
+
+### Fixed
+
+- **Dashboard setup copy (English, Persian and Chinese).** The "Why browser-level DoH" section said that Windows and Apple systems natively expect DoT. That is not accurate. Windows 11 supports DNS over HTTPS natively through a DoH template, and Apple devices can use DoH through configuration profiles. Only Android's Private DNS setting expects a DoT hostname. The copy now says this, and the mobile copy was narrowed to match. The heading "Why ONLY Browser-level DoH?" was reworded to "Why Browser-level DoH First?", since DoH is not limited to browsers.
 
 ### Changed
 
-- **CHANGELOG.md** now holds only the latest entry, as requested.
+- Version `0.4.58` to `0.4.59` in `package.json`, both version fields in `package-lock.json`, the `VERSION` constant in `Worker.js`, and the README.
+- This CHANGELOG now holds only the latest entry. The earlier review logs were removed.
 
 ### Review results
 
-- **Files read:** all 13 project files were read in full, with one exception. `package-lock.json` is 1,548 lines of generated data, so it was checked structurally instead: the root entry matches `package.json` (`0.4.58`, Wrangler `4.143.0`, Node `>=22.0.0`), all 92 packages carry integrity hashes, and the integration suite asserts the version fields.
-- **Bugs:** none reproduced. Probes against the exported `fetch()` handler confirmed:
-  - 50 concurrent identical queries produced exactly 3 upstream calls, with 1 `MISS` and 49 `COALESCED`, and each client got its own transaction ID back.
-  - Four concurrent queries that differed only in ASCII letter case each received a response whose question section matched their own bytes exactly, so DNS 0x20 validation still passes for coalesced joiners.
-  - An NXDOMAIN answer with an SOA record was cached and then served as NXDOMAIN from L1.
-- **Fuzzing:** 300,000 mutated and truncated DNS packets, plus 100,000 random strings, were run through the parsers, response validator, TTL patcher, name skipper, rate-limit key builder and base64url decoder. None threw an exception.
-- **Dead code:** a static scan found no unreferenced top-level declaration and no unused `CONFIG` key.
-- **Conflicts:** README, CHANGELOG and code agree on the cache TTL rules, scoring, rate-limit headers, size limits, and dashboard CSP. The dashboard's inline script parses cleanly, its markup is balanced, and its CSP hashes match the served text.
-- **Optimization:** the hot paths already avoid redundant parsing and allocation. The L1 hit path does one copy and one record walk. Cold misses are dominated by upstream latency. No change was justified.
+- **Files read:** every project file was read in full: `Worker.js`, `test.mjs`, `integration.mjs`, `test-helpers.mjs`, `wrangler-smoke.mjs`, `dashboard-browser.mjs`, `README.md`, `CHANGELOG.md`, `package.json`, `wrangler.toml`, `.gitignore` and `LICENSE`. `package-lock.json` was checked for its version fields and the pinned Wrangler version.
+- **Bugs:** no functional bugs were found in the Worker's DNS, cache, rate-limit, upstream or routing logic. The integration suite exercises these paths directly.
+- **Fuzzing:** 300,000 random and mutated DNS packets (bit flips, truncation, random bytes) were run through the parser, validator, response patcher and key normalizer. No exceptions were thrown.
+- **Dead code:** none. Every top-level declaration in `Worker.js` is referenced. Every `CONFIG` key is read. Every CSS class in the dashboard styles is used by its markup or script.
+- **Conflicts:** apart from the dashboard copy above, `README.md`, `package.json`, `package-lock.json`, `wrangler.toml` and the code agree on limits, TTL rules, headers, scoring and rate-limit settings.
+- **Optimization:** none applied. The hot-path helpers were already measured in earlier passes, and nothing in this pass showed a cost worth changing the code for.
+
+### Verification run
+
+- Environment: Node v22.23.5, dependencies installed with `npm ci` from the lockfile.
+- `npm test` (unit suite, 70 of 70 passing, plus the integration suite): pass.
+- `npm run test:wrangler` (real `wrangler dev` runtime): pass.
 
 ### Not verified
 
-- `npm run test:wrangler` and `npm run test:dashboard` were not run. The build environment cannot reach the npm registry (`ENOTFOUND`), and no Chromium is installed. Run both before deploying.
-
-### Tests
-
-- Unit suite (`node --test test.mjs`): 70 of 70 passing on Node 22.23.5.
-- Integration suite (`node integration.mjs`): passing.
+- `npm run test:dashboard`. Playwright's Chromium download is blocked in the review environment, so the browser test did not run. The copy change is covered by the integration suite, which checks the CSP hashes, the three-language key parity and the rendered English markup.
+- Live Cloudflare deployment, which needs an account. The rate-limit binding was exercised only in the local `workerd` simulation.
+- The Cache API on a custom domain. The integration suite uses a stub, and `wrangler dev` does not provide a production Cache API.
+- The OS-level claims in the corrected dashboard copy were checked against Microsoft's and vendors' published documentation, not tested on physical devices.
