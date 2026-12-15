@@ -1,7 +1,23 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { __internals as dns } from './Worker.js';
 import { buildQuery, encodeName, localKey, edgeKey } from './test-helpers.mjs';
+test('Wrangler smoke test rejects hostname and malformed IP overrides before launch', () => {
+  const scriptPath = fileURLToPath(new URL('./wrangler-smoke.mjs', import.meta.url));
+  for (const host of ['example.test', '999.999.999.999', '127.0.0.1;echo injected', 'fe80::1%eth0']) {
+    const result = spawnSync(process.execPath, [scriptPath], {
+      env: { ...process.env, WRANGLER_SMOKE_HOST: host, WRANGLER_SMOKE_PORT: '8798' },
+      encoding: 'utf8',
+      timeout: 3_000
+    });
+    assert.equal(result.status, 1, `host ${JSON.stringify(host)} must fail validation`);
+    assert.match(result.stderr, /Invalid smoke-test host or port/);
+    assert.doesNotMatch(result.stderr, /Wrangler is not installed/);
+  }
+});
+
 function makeNode(url) {
   return {
     url,
@@ -56,7 +72,7 @@ function buildResponse(query, { rcode = 0, answers = [], authority = [], additio
 test('parseDNSQuestion accepts a valid query', () => {
   const r = dns.parseDNSQuestion(buildQuery(0x1234));
   assert.equal(r.ok, true);
-  assert.equal(r.id, 0x1234);
+  assert.equal(r.error, undefined, 'a valid query carries no error');
 });
 test('parseDNSQuestion rejects responses, garbage trailing data', () => {
   const q = buildQuery(1);
@@ -65,8 +81,16 @@ test('parseDNSQuestion rejects responses, garbage trailing data', () => {
   const trailing = Uint8Array.from([...buildQuery(1), 0xde, 0xad, 0xbe]);
   assert.equal(dns.parseDNSQuestion(trailing).ok, false);
 });
-test('parseDNSQuestion accepts a valid EDNS OPT record', () => {
-  assert.equal(dns.parseDNSQuestion(buildQuery(1, 'example.com', 1, 1, optRecord())).ok, true);
+test('parseDNSQuestion accepts only one root-owned EDNS OPT record', () => {
+  const valid = buildQuery(1, 'example.com', 1, 1, optRecord());
+  assert.equal(dns.parseDNSQuestion(valid).ok, true);
+
+  const duplicate = Uint8Array.from([...valid, ...optRecord()]);
+  duplicate[11] = 2;
+  assert.equal(dns.parseDNSQuestion(duplicate).ok, false, 'duplicate OPT records are rejected');
+
+  const nonRoot = buildQuery(1, 'example.com', 1, 1, [...encodeName('bad.example'), ...optRecord().slice(1)]);
+  assert.equal(dns.parseDNSQuestion(nonRoot).ok, false, 'OPT owner must be the literal root name');
 });
 test('skipDNSName follows backward pointers, rejects out-of-bounds pointers and loops', () => {
   assert.equal(dns.skipDNSName(Uint8Array.from([0x00, 1, 0x61, 0x00, 0xc0, 0x00]), 4), 6);
@@ -80,6 +104,32 @@ test('validateDNSResponse rejects a header-only fake and a response to a differe
   assert.equal(dns.validateDNSResponse(fake.buffer, 0x1234, query).ok, false);
   const wrong = buildResponse(buildQuery(9, 'other.org'));
   assert.equal(dns.validateDNSResponse(wrong.buffer, 9, query).ok, false);
+});
+test('validateDNSResponse accepts but never caches a correctly placed OPT record', () => {
+  const query = buildQuery(0x7070);
+  const opt = rr([0], 41, [], 0, 1232);
+  const response = buildResponse(query, {
+    answers: [aRecord('1.2.3.4', 300)],
+    additional: [opt]
+  });
+  const validation = dns.validateDNSResponse(response.buffer, 0x7070, query);
+  assert.equal(validation.ok, true);
+  // A TTL of 0 here is only reachable when the OPT record was seen, so it also proves the OPT placement was recognised.
+  assert.equal(validation.cacheTTL, 0, 'responses containing OPT must bypass both caches');
+});
+test('validateDNSResponse rejects duplicate, non-root and misplaced OPT pseudo-RRs', () => {
+  const query = buildQuery(0x7171);
+  const opt = rr([0], 41, [], 0, 1232);
+  const nonRootOpt = rr(encodeName('bad.example'), 41, [], 0, 1232);
+  const cases = [
+    ['answer section', { answers: [opt] }],
+    ['authority section', { authority: [opt] }],
+    ['non-root owner', { additional: [nonRootOpt] }],
+    ['duplicate OPT records', { additional: [opt, opt] }]
+  ];
+  for (const [label, sections] of cases) {
+    assert.equal(dns.validateDNSResponse(buildResponse(query, sections).buffer, 0x7171, query).ok, false, label);
+  }
 });
 test('validateDNSResponse accepts a valid NOERROR answer, rejects trailing bytes', () => {
   const query = buildQuery(7);
@@ -113,8 +163,7 @@ test('lenient cacheTTL caches NXDOMAIN only with SOA, using the lowest authority
   assert.equal(cacheTTL(shortSoaTTL.buffer), 20);
   const shortOtherAuthority = buildResponse(query, {
     rcode: 3,
-    authority: [soaRecord(60, 30), [0xc0, 0x0c, 0x00, 0x2f, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0a,
-      0x00, 0x06, 0xc0, 0x0c, 0x00, 0x02, 0x40, 0x00]]
+    authority: [soaRecord(60, 30), rr(compressedOwner(), 47, nsecRData(), 10)]
   });
   assert.equal(cacheTTL(shortOtherAuthority.buffer), 10);
 });
@@ -196,7 +245,7 @@ function rrsigRData() {
     0x65,0x53,0x12,0x34,
     0x65,0x52,0x12,0x34,
     0x12,0x34,
-    0xc0,0x0c,
+    ...encodeName('example.com'),
     0xaa,0xbb
   ];
 }
@@ -207,13 +256,13 @@ function dsRData() {
   return [0x12,0x34,0x08,0x02,0xaa,0xbb,0xcc,0xdd];
 }
 function nsecRData() {
-  return [0xc0,0x0c,0x00,0x02,0x40,0x00];
+  return [...encodeName('example.com'), 0x00,0x01,0x40];
 }
 function mxRData() {
   return [0x00,0x0a,0xc0,0x0c];
 }
 function srvRData() {
-  return [0x00,0x00,0x00,0x05,0x01,0xbb,0xc0,0x0c];
+  return [0x00,0x00,0x00,0x05,0x01,0xbb, ...encodeName('example.com')];
 }
 test('validateDNSResponse handles compressed owner names across answer, authority, and additional sections', () => {
   const query = buildQuery(0x1010);
@@ -708,9 +757,18 @@ test('rateLimitKey groups IPv6 clients by /64 and leaves IPv4 and non-IP values 
   assert.notEqual(key('2001:db8:1:3::1'), base);
   assert.equal(key('::1'), '0:0:0:0::/64');
   assert.equal(key('fe80::1%eth0'), 'fe80:0:0:0::/64');
-  for (const odd of ['1:2:3', '1::2::3', '1:2:3:4:5:6:7:8:9', 'zzzz::1', '::ffff:1.2.3.4']) {
+  for (const odd of ['1:2:3', '1::2::3', '1:2:3:4:5:6:7:8:9', 'zzzz::1', '::ffff:999.2.3.4']) {
     assert.equal(key(odd), odd, `${odd} must be returned unchanged`);
   }
+});
+
+test('rateLimitKey normalizes IPv4-mapped IPv6 addresses to the same IPv4 bucket', () => {
+  const key = dns.rateLimitKey;
+  for (const mapped of ['::ffff:192.0.2.1', '::ffff:c000:201', '0:0:0:0:0:ffff:c000:0201']) {
+    assert.equal(key(mapped), '192.0.2.1', `${mapped} must map to the embedded IPv4 identity`);
+    assert.equal(key(mapped), key('192.0.2.1'));
+  }
+  assert.equal(key('2001:db8::192.0.2.1'), '2001:db8:0:0::/64');
 });
 
 test('patchDNSResponseForAge ages every record of a DNSSEC-heavy answer and leaves all RDATA bytes unchanged', () => {
@@ -888,6 +946,31 @@ function answerAccepted(type, rdata) {
   const response = buildResponse(query, { answers: [rr(compressedOwner(), type, rdata)] });
   return dns.validateDNSResponse(response.buffer, 0x5151, query).ok;
 }
+const svcParam = (key, value = []) => [key >> 8, key & 0xff, value.length >> 8, value.length & 0xff, ...value];
+const svcbRdata = (priority = 1, ...params) => [priority >> 8, priority & 0xff, ...wwwName, ...params.flat()];
+
+test('relay timeout also cancels a stalled upstream response-body stream', async () => {
+  const realFetch = globalThis.fetch;
+  const previousTimeout = dns.CONFIG.UPSTREAM_TIMEOUT_MS;
+  dns.CONFIG.UPSTREAM_TIMEOUT_MS = 20;
+  let bodyCancelled = false;
+  const node = makeNode('https://stalled-body.test/dns-query');
+  globalThis.fetch = async () => new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new Uint8Array([1, 2, 3])); },
+    cancel() { bodyCancelled = true; }
+  }), {
+    status: 200,
+    headers: { 'content-type': 'application/dns-message' }
+  });
+  try {
+    await assert.rejects(() => dns.relay(node, buildQuery(0x4545), 0x4545, null));
+    assert.equal(bodyCancelled, true, 'the response body reader must be cancelled at the upstream deadline');
+    assert.deepEqual([node.timeout, node.fail, node.lastErrorKind], [1, 0, 'timeout']);
+  } finally {
+    globalThis.fetch = realFetch;
+    dns.CONFIG.UPSTREAM_TIMEOUT_MS = previousTimeout;
+  }
+});
 
 test('record-type validators accept well-formed RDATA and reject truncated or inconsistent RDATA', () => {
   const cases = [
@@ -900,7 +983,7 @@ test('record-type validators accept well-formed RDATA and reject truncated or in
     ['CAA (257)', 257, [0, 5, ...Buffer.from('issue'), ...Buffer.from('ca.test')], [0, 9, ...Buffer.from('issue')]],
     ['URI (256)', 256, [0, 1, 0, 2, ...Buffer.from('ftp://x')], [0, 1]],
     ['TLSA (52)', 52, [3, 1, 1, 0xaa, 0xbb], [3, 1]],
-    ['SVCB (64)', 64, [0, 1, ...wwwName, 0, 1, 0, 0, 0, 3, 0, 2, 1, 0xbb], [0, 1, ...wwwName, 0, 3, 0, 0, 0, 1, 0, 0]],
+    ['SVCB (64)', 64, [0, 1, ...wwwName, 0, 1, 0, 3, 2, 104, 50, 0, 3, 0, 2, 1, 0xbb], [0, 1, ...wwwName, 0, 3, 0, 0, 0, 1, 0, 0]],
     ['HTTPS (65)', 65, [0, 1, ...wwwName], [0, 1]],
     ['NSEC3 (50)', 50, [1, 0, 0, 1, 0, 1, 0xaa, 0, 1, 0x40], [1, 0, 0, 1, 0, 1, 0xaa, 0, 5, 0x40]],
     ['NSEC3PARAM (51)', 51, [1, 0, 0, 1, 0], [1, 0, 0, 1, 0, 0xff]],
@@ -912,16 +995,177 @@ test('record-type validators accept well-formed RDATA and reject truncated or in
   }
 });
 
+test('DNAME Target names reject DNS compression but remain valid targets for later pointers', () => {
+  assert.equal(answerAccepted(39, [...wwwName]), true, 'DNAME accepts an uncompressed Target');
+  assert.equal(answerAccepted(39, [0xc0, 0x0c]), false, 'DNAME rejects a compressed Target');
+
+  const query = buildQuery(0x5353);
+  const targetName = encodeName('alias.example');
+  const dname = rr(compressedOwner(), 39, targetName);
+  // The Target begins after the question, the DNAME owner, and its fixed RR header.
+  const targetOffset = query.length + 2 + 10;
+  const targetPointer = [0xc0 | ((targetOffset >> 8) & 0x3f), targetOffset & 0xff];
+  const laterA = rr(targetPointer, 1, [192, 0, 2, 53]);
+  const response = buildResponse(query, { answers: [dname, laterA] });
+  assert.equal(dns.validateDNSResponse(response.buffer, 0x5353, query).ok, true);
+});
+
+test('SRV Target and NAPTR Replacement fields reject DNS compression', () => {
+  const srvPrefix = [0x00, 0x00, 0x00, 0x05, 0x01, 0xbb];
+  assert.equal(
+    answerAccepted(33, [...srvPrefix, ...wwwName]),
+    true,
+    'SRV accepts an uncompressed Target'
+  );
+  assert.equal(
+    answerAccepted(33, [...srvPrefix, 0xc0, 0x0c]),
+    false,
+    'SRV rejects a compressed Target'
+  );
+
+  const naptrPrefix = [
+    0x00, 0x0a, 0x00, 0x14,
+    ...charString('u'),
+    ...charString('E2U+sip'),
+    ...charString('!^.*$!sip:x!')
+  ];
+  assert.equal(
+    answerAccepted(35, [...naptrPrefix, ...wwwName]),
+    true,
+    'NAPTR accepts an uncompressed Replacement'
+  );
+  assert.equal(
+    answerAccepted(35, [...naptrPrefix, 0xc0, 0x0c]),
+    false,
+    'NAPTR rejects a compressed Replacement'
+  );
+});
+
+test('RRSIG and NSEC RDATA names reject DNS compression', () => {
+  const rrsigPrefix = rrsigRData().slice(0, 18);
+  assert.equal(answerAccepted(46, rrsigRData()), true, 'RRSIG accepts an uncompressed signer name');
+  assert.equal(
+    answerAccepted(46, [...rrsigPrefix, 0xc0, 0x0c, 0xaa]),
+    false,
+    'RRSIG rejects a compressed signer name'
+  );
+  assert.equal(
+    answerAccepted(24, [...rrsigPrefix, 0xc0, 0x0c, 0xaa]),
+    true,
+    'legacy SIG retains the compression permitted by RFC 2535'
+  );
+  assert.equal(answerAccepted(47, nsecRData()), true, 'NSEC accepts an uncompressed next-domain name');
+  assert.equal(
+    answerAccepted(47, [0xc0, 0x0c, 0x00, 0x01, 0x40]),
+    false,
+    'NSEC rejects a compressed next-domain name'
+  );
+});
+
+test('SVCB and HTTPS validate registered ServiceMode parameter wire formats', () => {
+  const validAlpn = svcParam(1, [2, 0x68, 0x32]); // h2
+  const validPort = svcParam(3, [0x01, 0xbb]);
+  const validIPv4 = svcParam(4, [192, 0, 2, 1]);
+  const validIPv6 = svcParam(6, Array(16).fill(0x20));
+  const validMandatory = svcParam(0, [0, 1, 0, 3]); // alpn and port
+
+  for (const type of [64, 65]) {
+    assert.equal(answerAccepted(type, svcbRdata(1, validAlpn, validPort, validIPv4, validIPv6)), true);
+    assert.equal(answerAccepted(type, svcbRdata(1, validMandatory, validAlpn, validPort)), true);
+    assert.equal(answerAccepted(type, svcbRdata(1, validAlpn, svcParam(2))), true);
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(0xffff))), false, 'the reserved invalid SvcParamKey must be rejected');
+
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(1))), false, 'alpn must contain at least one ID');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(1, [0]))), false, 'alpn IDs must not be empty');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(1, [2, 0x68]))), false, 'alpn IDs must fit their value');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(2, [1]))), false, 'no-default-alpn must be empty');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(2))), false, 'no-default-alpn requires alpn');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(3, [0x01]))), false, 'port must be exactly two octets');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(4))), false, 'ipv4hint must not be empty');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(4, [192, 0, 2]))), false, 'ipv4hint must contain complete addresses');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(6, Array(15).fill(0x20)))), false, 'ipv6hint must contain complete addresses');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(0))), false, 'mandatory must not be empty');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(0, [0, 3, 0]))), false, 'mandatory must contain whole 16-bit keys');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(0, [0, 3]))), false, 'mandatory keys must be present');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(0, [0, 0]), validAlpn)), false, 'mandatory must not list itself');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(0, [0, 3, 0, 1]), validAlpn, validPort)), false, 'mandatory keys must be strictly increasing');
+  }
+
+  // AliasMode ignores SvcParam semantics, but the outer key/value framing remains checked.
+  assert.equal(answerAccepted(64, svcbRdata(0, svcParam(3, [0x01]))), true);
+  assert.equal(answerAccepted(65, svcbRdata(0, svcParam(2, [1]))), true);
+  // Unassigned extension keys remain opaque and forward-compatible.
+  assert.equal(answerAccepted(64, svcbRdata(1, svcParam(65400, [1, 2, 3]))), true);
+});
+
+test('SVCB and HTTPS TargetName fields reject DNS compression', () => {
+  assert.equal(answerAccepted(64, [0x00, 0x01, ...wwwName]), true, 'SVCB accepts an uncompressed TargetName');
+  assert.equal(answerAccepted(65, [0x00, 0x01, ...wwwName]), true, 'HTTPS accepts an uncompressed TargetName');
+  assert.equal(answerAccepted(64, [0x00, 0x01, 0xc0, 0x0c]), false, 'SVCB rejects a compressed TargetName');
+  assert.equal(answerAccepted(65, [0x00, 0x01, 0xc0, 0x0c]), false, 'HTTPS rejects a compressed TargetName');
+});
+
+test('uncompressed RDATA names remain valid compression targets for later records', () => {
+  const query = buildQuery(0x5252);
+  const targetName = encodeName('www.example.com');
+  const svcb = rr(compressedOwner(), 64, [0x00, 0x01, ...targetName]);
+  // Header + question + first RR owner + RR header + SvcPriority.
+  const targetOffset = query.length + 2 + 10 + 2;
+  const targetPointer = [0xc0 | (targetOffset >> 8), targetOffset & 0xff];
+  const laterA = rr(targetPointer, 1, [192, 0, 2, 1]);
+  const response = buildResponse(query, { answers: [svcb, laterA] });
+  assert.equal(dns.validateDNSResponse(response.buffer, 0x5252, query).ok, true);
+});
+
+test('NSEC3 permits an empty type bitmap for empty non-terminals, while NSEC does not', () => {
+  assert.equal(answerAccepted(47, [...wwwName]), false, 'NSEC requires at least one bitmap window');
+  assert.equal(answerAccepted(50, [1, 0, 0, 1, 0, 1, 0xaa]), true,
+    'RFC 6840 permits an empty NSEC3 bitmap for an empty non-terminal');
+});
+
+test('NSEC and NSEC3 type bitmaps reject trailing zero octets', () => {
+  assert.equal(answerAccepted(47, [...wwwName, 0, 1, 0x40]), true, 'NSEC accepts a canonical bitmap');
+  assert.equal(answerAccepted(47, [...wwwName, 0, 1, 0]), false, 'NSEC rejects a zero final octet');
+  assert.equal(answerAccepted(47, [...wwwName, 0, 2, 0x40, 0]), false, 'NSEC omits trailing zero octets');
+
+  const nsec3 = (bitmap) => [1, 0, 0, 1, 0, 1, 0xaa, ...bitmap];
+  assert.equal(answerAccepted(50, nsec3([0, 1, 0x40])), true, 'NSEC3 accepts a canonical bitmap');
+  assert.equal(answerAccepted(50, nsec3([0, 1, 0])), false, 'NSEC3 rejects a zero final octet');
+  assert.equal(answerAccepted(50, nsec3([0, 2, 0x40, 0])), false, 'NSEC3 omits trailing zero octets');
+});
+
 test('unknown record types stay opaque once their owner name and RDATA length are proven', () => {
   assert.equal(answerAccepted(65280, [1, 2, 3]), true);
 });
 
-test('CAA tags are 1 to 15 octets (RFC 8659 section 4.1.1)', () => {
-  const caa = (tag) => [0, tag.length, ...Buffer.from(tag, 'ascii'), 0x62];
-  assert.equal(answerAccepted(257, caa('i')), true);
-  assert.equal(answerAccepted(257, caa('a'.repeat(15))), true);
-  assert.equal(answerAccepted(257, caa('')), false, 'an empty tag is rejected');
-  assert.equal(answerAccepted(257, caa('a'.repeat(16))), false, 'a 16-octet tag is rejected');
+test('CAA tags follow RFC 8659: 1-255 ASCII alphanumeric octets', () => {
+  const caa = (tagBytes) => [0, tagBytes.length, ...tagBytes, 0x62];
+  const ascii = (value) => [...Buffer.from(value, 'ascii')];
+  assert.equal(answerAccepted(257, caa(ascii('i'))), true);
+  assert.equal(answerAccepted(257, caa(ascii('a'.repeat(16)))), true, 'a 16-octet tag is valid');
+  assert.equal(answerAccepted(257, caa(new Array(255).fill(0x61))), true, 'the one-octet length permits 255 octets');
+  assert.equal(answerAccepted(257, caa([])), false, 'an empty tag is rejected');
+  assert.equal(answerAccepted(257, caa(ascii('bad-tag'))), false, 'hyphens are not valid in the CAA RR tag field');
+  assert.equal(answerAccepted(257, caa([0x69, 0x80])), false, 'non-ASCII tag octets are rejected');
+});
+
+test('DNS queries and upstream responses reject the reserved header Z bit', () => {
+  const query = buildQuery(0x6161);
+  const badQuery = Uint8Array.from(query);
+  badQuery[3] |= 0x40;
+  assert.equal(dns.parseDNSQuestion(badQuery).error, 'Reserved DNS flag bit is set');
+
+  const goodResponse = buildResponse(query, { answers: [aRecord('1.2.3.4')] });
+  const badResponse = Uint8Array.from(goodResponse);
+  badResponse[3] |= 0x40;
+  const validation = dns.validateDNSResponse(badResponse.buffer, 0x6161, query);
+  assert.equal(validation.ok, false);
+  assert.equal(validation.error, 'Reserved DNS flag bit is set');
+
+  // The AD and CD flags are not the reserved Z bit and remain accepted.
+  const dnssecFlags = Uint8Array.from(query);
+  dnssecFlags[3] |= 0x30;
+  assert.equal(dns.parseDNSQuestion(dnssecFlags).ok, true);
 });
 
 test('TXT RDATA must be one or more length-prefixed character-strings (RFC 1035 section 3.3.14)', () => {

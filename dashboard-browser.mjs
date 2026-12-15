@@ -53,6 +53,8 @@ try {
   // Chromium reports CSP violations as console errors.
   page.on('console', (msg) => { if (msg.type() === 'error') problems.push(`console: ${msg.text()}`); });
   await page.goto(`${base}/`, { waitUntil: 'load' });
+  // Loading the page must not persist a language the visitor never chose.
+  assert.equal(await page.evaluate(() => localStorage.getItem('doc_v6')), null);
 
   // Language menu: open, pick each language, and check the title and lang attribute.
   for (const lang of ['fa', 'zh', 'en']) {
@@ -61,6 +63,7 @@ try {
     assert.equal(await page.getAttribute('html', 'lang'), lang);
   }
   assert.equal(await page.innerText('#mainTitle'), 'Secure DNS over HTTPS');
+  assert.equal(await page.title(), 'Secure DNS over HTTPS (DoH) Pro');
 
   // Tabs: only the selected panel is visible.
   await page.click('#btnF');
@@ -80,6 +83,7 @@ try {
   await page.evaluate(() => localStorage.setItem('doc_v6', 'zh'));
   await page.reload({ waitUntil: 'load' });
   assert.equal(await page.innerText('#mainTitle'), 'Secure DoH 安全加密中心');
+  assert.equal(await page.title(), 'Secure DoH 安全加密中心');
   // The copy feedback follows the active language, not only English.
   await page.click('#copyBtn');
   for (let i = 0; i < 50 && (await page.innerText('#txtCopy')) !== '已复制!'; i++) {

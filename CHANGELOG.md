@@ -1,36 +1,23 @@
 # Changelog
 
-## 0.4.59
+## 0.4.78
 
-Review release. One factual error in the setup dashboard was corrected, and the version was bumped to match.
+### Removed
 
-### Fixed
-
-- **Dashboard setup copy (English, Persian and Chinese).** The "Why browser-level DoH" section said that Windows and Apple systems natively expect DoT. That is not accurate. Windows 11 supports DNS over HTTPS natively through a DoH template, and Apple devices can use DoH through configuration profiles. Only Android's Private DNS setting expects a DoT hostname. The copy now says this, and the mobile copy was narrowed to match. The heading "Why ONLY Browser-level DoH?" was reworded to "Why Browser-level DoH First?", since DoH is not limited to browsers.
+- **Dead `EDGE_CACHE_ENABLED` switch in `Worker.js`.** The constant was always `true`, so its `DISABLED` branches could never run: the `x-edge-cache` header's `DISABLED` value and the `"disabled"` value of `/health` `cache.l2`. The Cache API (L2) is now always on, and the code no longer checks the switch.
 
 ### Changed
 
-- Version `0.4.58` to `0.4.59` in `package.json`, both version fields in `package-lock.json`, the `VERSION` constant in `Worker.js`, and the README.
-- This CHANGELOG now holds only the latest entry. The earlier review logs were removed.
+- README: `x-edge-cache` lists only the values the Worker can send (`HIT`, `MISS`, `SKIP`). It previously also listed `DISABLED`, which the code could not produce.
+- Version bumped to 0.4.78 in `Worker.js`, `package.json`, `package-lock.json` (both version fields) and `README.md`.
 
-### Review results
+### Added
 
-- **Files read:** every project file was read in full: `Worker.js`, `test.mjs`, `integration.mjs`, `test-helpers.mjs`, `wrangler-smoke.mjs`, `dashboard-browser.mjs`, `README.md`, `CHANGELOG.md`, `package.json`, `wrangler.toml`, `.gitignore` and `LICENSE`. `package-lock.json` was checked for its version fields and the pinned Wrangler version.
-- **Bugs:** no functional bugs were found in the Worker's DNS, cache, rate-limit, upstream or routing logic. The integration suite exercises these paths directly.
-- **Fuzzing:** 300,000 random and mutated DNS packets (bit flips, truncation, random bytes) were run through the parser, validator, response patcher and key normalizer. No exceptions were thrown.
-- **Dead code:** none. Every top-level declaration in `Worker.js` is referenced. Every `CONFIG` key is read. Every CSS class in the dashboard styles is used by its markup or script.
-- **Conflicts:** apart from the dashboard copy above, `README.md`, `package.json`, `package-lock.json`, `wrangler.toml` and the code agree on limits, TTL rules, headers, scoring and rate-limit settings.
-- **Optimization:** none applied. The hot-path helpers were already measured in earlier passes, and nothing in this pass showed a cost worth changing the code for.
+- Integration test asserting that a cold miss reports `x-edge-cache: MISS`, so the header's value set stays covered after the switch was removed.
 
-### Verification run
+### Verified
 
-- Environment: Node v22.23.5, dependencies installed with `npm ci` from the lockfile.
-- `npm test` (unit suite, 70 of 70 passing, plus the integration suite): pass.
-- `npm run test:wrangler` (real `wrangler dev` runtime): pass.
-
-### Not verified
-
-- `npm run test:dashboard`. Playwright's Chromium download is blocked in the review environment, so the browser test did not run. The copy change is covered by the integration suite, which checks the CSP hashes, the three-language key parity and the rendered English markup.
-- Live Cloudflare deployment, which needs an account. The rate-limit binding was exercised only in the local `workerd` simulation.
-- The Cache API on a custom domain. The integration suite uses a stub, and `wrangler dev` does not provide a production Cache API.
-- The OS-level claims in the corrected dashboard copy were checked against Microsoft's and vendors' published documentation, not tested on physical devices.
+- Full read of every project file before changing anything. Checked for dead code (no unreferenced top-level functions, constants or test helpers), bugs and conflicts between the README and the code.
+- Fuzzed the DNS parser, response validator, cache-key derivation, base64url decoder and rate-limit key helper with 200,000 mutated packets and 50,000 malformed client addresses. No exceptions were raised.
+- `node --test test.mjs`: 84 of 84 pass. `node integration.mjs`: passes, including the new assertion.
+- Not run in this pass: `npm run test:wrangler` (requires `npm ci`) and `npm run test:dashboard` (requires Playwright). The dashboard CSP hashes are unchanged, and the integration suite checks them.

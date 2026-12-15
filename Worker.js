@@ -1,17 +1,18 @@
-const VERSION = '0.4.59';
+const VERSION = '0.4.78';
 const MAX_DNS_MESSAGE_BYTES = 4096;
 const DNS_HEADER_BYTES = 12;
 const DNS_TOO_SHORT = 'DNS message too short';
+const CLIENT_ERRORS = new WeakSet();
 // Allowed methods per endpoint. The Allow header is derived from these lists, so it cannot drift.
 const DNS_METHODS = ['GET', 'POST'];
 const READ_METHODS = ['GET', 'HEAD'];
 // Response header sets shared by every route, so each header is written once.
 const NO_STORE = { 'cache-control': 'no-store' };
 const NOSNIFF = { 'x-content-type-options': 'nosniff' };
+const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', ...NOSNIFF };
 const DNS_MEDIA_TYPE = 'application/dns-message';
 const CONFIG = {
   DNS_PATH: '/dns-query',
-  EDGE_CACHE_ENABLED: true,
   EDGE_CACHE_PATH: '/__doh-cache/v1',
   LOCAL_CACHE_MAX_TTL_SECONDS: 300,
   EDGE_CACHE_MAX_TTL_SECONDS: 86_400,
@@ -84,9 +85,13 @@ export default {
       const methodError = validateMethod(req.method, READ_METHODS);
       if (methodError) return methodError;
       if (url.pathname === '/health') {
-        return jsonResponse(getHealthSnapshot(), {
-          ...NO_STORE
-        });
+        if (req.method === 'HEAD') {
+          return new Response(null, { headers: { ...JSON_HEADERS, ...NO_STORE } });
+        }
+        return jsonResponse(getHealthSnapshot(), NO_STORE);
+      }
+      if (req.method === 'HEAD') {
+        return new Response(null, { headers: await uiHeaders() });
       }
       return renderUI(url.origin);
     }
@@ -98,9 +103,11 @@ async function handleDNS(req, url, ctx) {
   try {
     payload = await readDNSPayload(req, url);
   } catch (err) {
-    // Only deliberate messages carrying an HTTP status (taggedError with { status }) are client-safe; anything else (for example a
-    // body-stream failure) must not leak internal error text.
-    return textResponse(err?.status ? err.message : 'Invalid DNS query', err?.status || 400, {
+    // Only errors created by our own input validation are safe to show. A request-body stream
+    // can reject with an arbitrary object (including one with a `status` property), so status
+    // alone must never make an internal error message client-visible.
+    const isClientError = CLIENT_ERRORS.has(err);
+    return textResponse(isClientError ? err.message : 'Invalid DNS query', isClientError ? err.status : 400, {
       ...NO_STORE
     });
   }
@@ -121,36 +128,33 @@ async function handleDNS(req, url, ctx) {
   if (!parsed.ok) {
     return textResponse(parsed.error, 400, NO_STORE);
   }
-  let edgeKey = null;
-  if (CONFIG.EDGE_CACHE_ENABLED) {
-    edgeKey = await edgeKeyFromNormalized(normalized);
-    const edgeHit = await getEdgeCache(edgeKey, id, url.origin, payload);
-    if (edgeHit) {
-      const promotedTTL = cappedTTL(
-        edgeHit.ttlSeconds - edgeHit.ageSeconds,
-        CONFIG.LOCAL_CACHE_MAX_TTL_SECONDS
-      );
-      setCache(
-        localKey,
-        edgeHit.body,
-        promotedTTL,
-        edgeHit.storedAt,
-        Math.min(
-          edgeHit.storedAt + edgeHit.ttlSeconds * 1000,
-          Date.now() + promotedTTL * 1000
-        )
-      );
-      return dnsResponse(edgeHit.responseBody, {
-        'x-cache': 'L2-HIT',
-        'x-edge-cache': 'HIT',
-        'x-upstreams': '0'
-      });
-    }
-    // The L2 lookup above is asynchronous: another request may have finished (L1 filled,
-    // in-flight entry removed) or started a lookup in the meantime.
-    const raced = serveLocal(localKey, id, payload);
-    if (raced) return raced;
+  const edgeKey = await edgeKeyFromNormalized(normalized);
+  const edgeHit = await getEdgeCache(edgeKey, id, url.origin, payload);
+  if (edgeHit) {
+    const promotedTTL = cappedTTL(
+      edgeHit.ttlSeconds - edgeHit.ageSeconds,
+      CONFIG.LOCAL_CACHE_MAX_TTL_SECONDS
+    );
+    setCache(
+      localKey,
+      edgeHit.body,
+      promotedTTL,
+      edgeHit.storedAt,
+      Math.min(
+        edgeHit.storedAt + edgeHit.ttlSeconds * 1000,
+        Date.now() + promotedTTL * 1000
+      )
+    );
+    return dnsResponse(edgeHit.responseBody, {
+      'x-cache': 'L2-HIT',
+      'x-edge-cache': 'HIT',
+      'x-upstreams': '0'
+    });
   }
+  // The L2 lookup above is asynchronous: another request may have finished (L1 filled,
+  // in-flight entry removed) or started a lookup in the meantime.
+  const raced = serveLocal(localKey, id, payload);
+  if (raced) return raced;
   if (APP_STATE.inflight.size >= CONFIG.MAX_INFLIGHT_ENTRIES) {
     return textResponse('Resolver busy, please retry', 503, {
       ...NO_STORE,
@@ -158,8 +162,11 @@ async function handleDNS(req, url, ctx) {
     });
   }
   const job = (async () => {
-    const result = await resolveWithParallelRace(RESOLVER_NODES, payload, id);
+    // The upstream answer was generated after the query was sent, so counting its age from the
+    // start of the race is never shorter than the true age. Counting from the end of the race
+    // (the winner's arrival) overstated the cached lifetime by the race duration.
     const storedAt = Date.now();
+    const result = await resolveWithParallelRace(RESOLVER_NODES, payload, id);
     // relay() already computed the cache TTL during its single-pass analysis.
     const ttlSeconds = result.cacheTTL;
     if (ttlSeconds > 0) {
@@ -172,18 +179,15 @@ async function handleDNS(req, url, ctx) {
         localTTL,
         storedAt
       );
-      if (CONFIG.EDGE_CACHE_ENABLED) {
-        // putEdgeCache() never rejects, and it is started here whether or not a context exists.
-        // waitUntil() only keeps it alive after the response is sent.
-        const write = putEdgeCache(
-          edgeKey,
-          result.body,
-          ttlSeconds, // already clamped to EDGE_CACHE_MIN/MAX_TTL_SECONDS during analysis
-          storedAt,
-          url.origin
-        );
-        ctx?.waitUntil?.(write);
-      }
+      // putEdgeCache() never rejects. waitUntil() only keeps it alive after the response is sent.
+      const write = putEdgeCache(
+        edgeKey,
+        result.body,
+        ttlSeconds, // already clamped to EDGE_CACHE_MIN/MAX_TTL_SECONDS during analysis
+        storedAt,
+        url.origin
+      );
+      ctx?.waitUntil?.(write);
     }
     return { ...result, storedAt };
   })();
@@ -193,7 +197,7 @@ async function handleDNS(req, url, ctx) {
     const responseBody = patchDNSResponseForAge(result.body, id, 0, payload);
     return dnsResponse(responseBody, winnerHeaders(result, {
       'x-cache': 'MISS',
-      'x-edge-cache': CONFIG.EDGE_CACHE_ENABLED ? 'MISS' : 'DISABLED',
+      'x-edge-cache': 'MISS',
       'x-upstreams': String(result.attempts)
     }));
   } catch (err) {
@@ -284,27 +288,45 @@ async function readDNSPayload(req, url) {
 }
 // makeTooLarge() supplies the error to throw when the body exceeds maxBytes, so each caller
 // keeps its own classification without a second try/catch.
-async function readCappedBody(source, maxBytes, makeTooLarge) {
+async function readCappedBody(source, maxBytes, makeTooLarge, signal = null) {
   const reader = source.body?.getReader();
   // Without a body there is no message to cap: an empty buffer is the whole answer.
-  if (!reader) return new Uint8Array(0);
+  if (!reader) {
+    if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+    return new Uint8Array(0);
+  }
   const chunks = [];
   let total = 0;
+  const cancelReader = (reason) => {
+    try { reader.cancel(reason).catch(() => {}); } catch (_) {}
+  };
+  const onAbort = () => cancelReader(signal.reason);
+  if (signal?.aborted) {
+    cancelReader(signal.reason);
+    try { reader.releaseLock(); } catch (_) {}
+    throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+  }
+  signal?.addEventListener('abort', onAbort, { once: true });
   try {
     while (true) {
       const { value, done } = await reader.read();
+      // reader.cancel() resolves pending reads; check the signal before treating that as EOF.
+      // This is also the only check inside the loop: nothing awaits between it and the next read,
+      // so an abort cannot land in between.
+      if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
       if (done) break;
       if (value.byteLength === 0) continue;
       total += value.byteLength;
       if (total > maxBytes) {
         // Release the stream without waiting on it: cancel() on a shared (tee'd) body settles
         // only after every branch is cancelled, and this request fails either way.
-        reader.cancel('message-too-large').catch(() => {});
+        cancelReader('message-too-large');
         throw makeTooLarge();
       }
       chunks.push(value);
     }
   } finally {
+    signal?.removeEventListener('abort', onAbort);
     try { reader.releaseLock(); } catch (_) {}
   }
   // Copy so the returned buffer is exactly message-sized (a pooled chunk may be a
@@ -346,7 +368,6 @@ function parseDNSQuestion(bytes) {
   if (bytes.byteLength < DNS_HEADER_BYTES) {
     return { ok: false, error: DNS_TOO_SHORT };
   }
-  const id = (bytes[0] << 8) | bytes[1];
   const flags = (bytes[2] << 8) | bytes[3];
   const qdcount = (bytes[4] << 8) | bytes[5];
   const ancount = (bytes[6] << 8) | bytes[7];
@@ -358,6 +379,10 @@ function parseDNSQuestion(bytes) {
   if ((flags & 0x7800) !== 0) {
     return { ok: false, error: 'Unsupported DNS opcode' };
   }
+  // RFC 1035 reserves the Z bit; it must be zero in every DNS query.
+  if ((flags & 0x0040) !== 0) {
+    return { ok: false, error: 'Reserved DNS flag bit is set' };
+  }
   if (qdcount !== 1 || ancount !== 0 || nscount !== 0) {
     return { ok: false, error: 'Invalid DNS query section counts' };
   }
@@ -367,15 +392,23 @@ function parseDNSQuestion(bytes) {
     return { ok: false, error: 'Incomplete DNS question' };
   }
   let offset = questionEnd + 4;
+  let sawOPT = false;
   for (let i = 0; i < arcount; i++) {
     const rr = readResourceRecord(bytes, offset, nameContext);
     if (!rr) return { ok: false, error: 'Malformed additional record in DNS query' };
+    // RFC 6891: an OPT pseudo-RR has the literal root owner and must be unique.
+    if (rr.type === 41) {
+      if (sawOPT || !rr.ownerIsRoot) {
+        return { ok: false, error: 'Malformed additional record in DNS query' };
+      }
+      sawOPT = true;
+    }
     offset = rr.rdEnd;
   }
   if (offset !== bytes.length) {
     return { ok: false, error: 'Unexpected trailing data in DNS query' };
   }
-  return { ok: true, id };
+  return { ok: true };
 }
 async function resolveWithParallelRace(nodes, packet, expectedID) {
   if (!nodes.length) throw new Error('No upstreams configured');
@@ -491,7 +524,8 @@ async function relay(node, packet, expectedID, signal) {
     const bodyBytes = await readCappedBody(
       res,
       CONFIG.MAX_UPSTREAM_DNS_MESSAGE_BYTES,
-      () => taggedError('Upstream DNS response too large', { kind: 'response-too-large' })
+      () => taggedError('Upstream DNS response too large', { kind: 'response-too-large' }),
+      combinedSignal
     );
     const body = bodyBytes.buffer;
     const validation = validateDNSResponse(body, expectedID, packet);
@@ -563,6 +597,10 @@ function validateDNSResponse(responseBuffer, expectedID, queryBytes) {
   if ((flags & 0x8000) === 0) {
     return { ok: false, error: 'Upstream returned a DNS query, not response', rcode, cacheTTL: 0 };
   }
+  // Do not relay/cache responses that set the reserved DNS header Z bit.
+  if ((flags & 0x0040) !== 0) {
+    return { ok: false, error: 'Reserved DNS flag bit is set', rcode, cacheTTL: 0 };
+  }
   if (strict && (flags & 0x7800) !== 0) {
     return { ok: false, error: 'Unexpected DNS opcode in upstream response', rcode, cacheTTL: 0 };
   }
@@ -589,7 +627,7 @@ function validateDNSResponse(responseBuffer, expectedID, queryBytes) {
   let authorityMin = Infinity;
   let soaNegativeMin = Infinity;
   // RFC 6891 section 6.1.3: the top 8 bits of the OPT record's TTL extend the 4-bit header
-  // RCODE. Only the first OPT record in the additional section counts.
+  // RCODE. A valid message has at most one OPT in the additional section.
   let extendedRcode = 0;
   let sawOPT = false;
   const authorityEnd = ancount + nscount;
@@ -601,10 +639,13 @@ function validateDNSResponse(responseBuffer, expectedID, queryBytes) {
     }
     offset = rr.rdEnd;
     if (rr.type === 41) {
-      if (i >= authorityEnd && !sawOPT) {
-        sawOPT = true;
-        extendedRcode = rr.ttl >>> 24;
+      // RFC 6891: OPT is a single pseudo-RR in the additional section, with a literal
+      // root owner. Reject invalid placement/duplicates instead of misreading its RCODE.
+      if (i < authorityEnd || sawOPT || !rr.ownerIsRoot) {
+        return { ok: false, error: 'Malformed OPT record in upstream response', rcode, cacheTTL: 0 };
       }
+      sawOPT = true;
+      extendedRcode = rr.ttl >>> 24;
       continue;
     }
     if (i >= authorityEnd) continue;
@@ -625,7 +666,8 @@ function validateDNSResponse(responseBuffer, expectedID, queryBytes) {
   const fullRcode = rcode | (extendedRcode << 4);
   let cacheTTL = 0;
   // Truncated (TC) answers and non-NOERROR/NXDOMAIN rcodes are relayed but never cached.
-  if ((flags & 0x0200) === 0 && (fullRcode === 0 || fullRcode === 3)) {
+  // RFC 6891 section 6.2.1: OPT pseudo-RRs are transaction metadata and must not be cached.
+  if (!sawOPT && (flags & 0x0200) === 0 && (fullRcode === 0 || fullRcode === 3)) {
     const negativeTTL = soaNegativeMin === Infinity ? Infinity : Math.min(authorityMin, soaNegativeMin);
     // A negative answer (NXDOMAIN/NODATA) needs an SOA; any answer-section records
     // (for example the CNAME chain in front of an NXDOMAIN) bound the lifetime too.
@@ -645,19 +687,23 @@ function validateDNSResponse(responseBuffer, expectedID, queryBytes) {
 function createDNSNameContext() {
   return { nameOffsets: new Set() };
 }
-function skipDNSName(bytes, offset, context = null) {
+// Walks one wire-format domain name starting at `offset` and returns the offset just past it, or -1
+// when the name is malformed. `limit` bounds every read. Compression pointers are followed only when
+// `allowPointers` is set; each pointer must target a prior name boundary when a `context` is given.
+// The expanded length is capped at the DNS 255-octet limit, including across pointer jumps.
+function walkDNSName(bytes, offset, limit, context, allowPointers) {
   let pos = offset;
   let end = -1;
   let jumps = 0;
   let expandedWireLength = 1;
-  while (pos < bytes.length) {
+  while (pos < limit) {
     const len = bytes[pos];
     if (len === 0) {
       if (context) context.nameOffsets.add(pos);
       return end < 0 ? pos + 1 : end;
     }
-    if ((len & 0xc0) === 0xc0) {
-      if (pos + 1 >= bytes.length) return -1;
+    if (allowPointers && (len & 0xc0) === 0xc0) {
+      if (pos + 1 >= limit) return -1;
       const pointer = ((len & 0x3f) << 8) | bytes[pos + 1];
       if (pointer >= pos) return -1;
       if (context && (pointer < DNS_HEADER_BYTES || !context.nameOffsets.has(pointer))) return -1;
@@ -669,9 +715,7 @@ function skipDNSName(bytes, offset, context = null) {
       pos = pointer;
       continue;
     }
-    if ((len & 0xc0) !== 0 || pos + 1 + len > bytes.length) {
-      return -1;
-    }
+    if ((len & 0xc0) !== 0 || pos + 1 + len > limit) return -1;
     if (expandedWireLength + len + 1 > 255) return -1;
     expandedWireLength += len + 1;
     if (context) context.nameOffsets.add(pos);
@@ -679,10 +723,28 @@ function skipDNSName(bytes, offset, context = null) {
   }
   return -1;
 }
+// Name that may use compression (question names, most RDATA names).
+function skipDNSName(bytes, offset, context = null) {
+  return walkDNSName(bytes, offset, bytes.length, context, true);
+}
+// Some RDATA name fields explicitly prohibit DNS compression. Keep their
+// boundaries in the shared context so later, otherwise-valid names can point to them.
+function skipUncompressedDNSName(bytes, offset, limit, context = null) {
+  return walkDNSName(bytes, offset, limit, context, false);
+}
+// Two consecutive domain names filling RDATA from `pos` (MINFO, RP, PX, and the SOA names).
+// Returns the offset after the second name, or -1.
+function skipNamePair(bytes, pos, rdEnd, context) {
+  const first = skipDNSName(bytes, pos, context);
+  if (first < 0 || first > rdEnd) return -1;
+  return skipDNSName(bytes, first, context);
+}
 function questionMatchesQuery(responseBytes, responseNameEnd, queryBytes) {
   const queryNameEnd = skipDNSName(queryBytes, DNS_HEADER_BYTES);
   if (queryNameEnd < 0 || queryNameEnd !== responseNameEnd) return false;
-  if (queryNameEnd + 4 > queryBytes.length || responseNameEnd + 4 > responseBytes.length) return false;
+  // QTYPE and QCLASS (4 bytes) must exist in both packets. Checked explicitly: an out-of-range read is
+  // undefined, and undefined === undefined would otherwise count as a match.
+  if (responseNameEnd + 4 > responseBytes.length || queryNameEnd + 4 > queryBytes.length) return false;
   for (let i = DNS_HEADER_BYTES; i < responseNameEnd; i++) {
     let r = responseBytes[i];
     let q = queryBytes[i];
@@ -832,46 +894,50 @@ function readResourceRecord(bytes, offset, context = null) {
   const rdEnd = rdataOffset + rdLength;
   if (rdEnd > bytes.length) return null;
   if (!validateRData(bytes, type, rrClass, rdataOffset, rdEnd, context)) return null;
-  return { type, ttl, rdataOffset, rdEnd };
+  return {
+    type,
+    ttl,
+    rdataOffset,
+    rdEnd,
+    ownerIsRoot: bytes[offset] === 0 && nameEnd === offset + 1
+  };
 }
-const SINGLE_NAME_TYPES = new Set([2, 3, 4, 5, 7, 8, 9, 12, 39]);
+const SINGLE_NAME_TYPES = new Set([2, 3, 4, 5, 7, 8, 9, 12]);
 const PREF_NAME_TYPES = new Set([15, 18, 21, 36]);
 function validateRData(bytes, type, rrClass, rdataOffset, rdEnd, context) {
-  const readName = (offset) => skipDNSName(bytes, offset, context);
   if (rrClass === 1 && type === 1) return rdEnd - rdataOffset === 4;
   if (rrClass === 1 && type === 28) return rdEnd - rdataOffset === 16;
   if (SINGLE_NAME_TYPES.has(type)) {
-    const end = readName(rdataOffset);
+    const end = skipDNSName(bytes, rdataOffset, context);
+    return end >= 0 && end === rdEnd;
+  }
+  if (type === 39) {
+    // RFC 6672 section 2.5: a DNAME Target name MUST NOT be compressed.
+    const end = skipUncompressedDNSName(bytes, rdataOffset, rdEnd, context);
     return end >= 0 && end === rdEnd;
   }
   if (type === 14 || type === 17) {
-    let pos = readName(rdataOffset);
-    if (pos < 0 || pos > rdEnd) return false;
-    pos = readName(pos);
-    return pos >= 0 && pos === rdEnd;
+    return skipNamePair(bytes, rdataOffset, rdEnd, context) === rdEnd;
   }
   if (type === 6) {
-    let pos = readName(rdataOffset);
-    if (pos < 0 || pos > rdEnd) return false;
-    pos = readName(pos);
-    return pos >= 0 && pos + 20 === rdEnd;
+    // SOA: two names, then exactly five 32-bit numbers (20 octets) filling the rest of RDATA.
+    const end = skipNamePair(bytes, rdataOffset, rdEnd, context);
+    return end >= 0 && end + 20 === rdEnd;
   }
   if (PREF_NAME_TYPES.has(type)) {
     if (rdataOffset + 2 > rdEnd) return false;
-    const end = readName(rdataOffset + 2);
+    const end = skipDNSName(bytes, rdataOffset + 2, context);
     return end >= 0 && end === rdEnd;
   }
   if (type === 33) {
     if (rdataOffset + 6 > rdEnd) return false;
-    const end = readName(rdataOffset + 6);
+    // RFC 2782 prohibits compression in the SRV Target field.
+    const end = skipUncompressedDNSName(bytes, rdataOffset + 6, rdEnd, context);
     return end >= 0 && end === rdEnd;
   }
   if (type === 26) {
     if (rdataOffset + 2 > rdEnd) return false;
-    let pos = readName(rdataOffset + 2);
-    if (pos < 0 || pos > rdEnd) return false;
-    pos = readName(pos);
-    return pos >= 0 && pos === rdEnd;
+    return skipNamePair(bytes, rdataOffset + 2, rdEnd, context) === rdEnd;
   }
   if (type === 35) {
     let pos = rdataOffset;
@@ -883,14 +949,18 @@ function validateRData(bytes, type, rrClass, rdataOffset, rdEnd, context) {
       if (pos + length > rdEnd) return false;
       pos += length;
     }
-    const end = readName(pos);
+    // RFC 3403 prohibits compression in the NAPTR Replacement field.
+    const end = skipUncompressedDNSName(bytes, pos, rdEnd, context);
     return end >= 0 && end === rdEnd;
   }
   if (type === 24 || type === 46) {
     const fixed = 18;
     if (rdataOffset + fixed > rdEnd) return false;
     const signerStart = rdataOffset + fixed;
-    const end = readName(signerStart);
+    // Legacy SIG (24) permits compression (RFC 2535); RRSIG (46) forbids it (RFC 4034).
+    const end = type === 46
+      ? skipUncompressedDNSName(bytes, signerStart, rdEnd, context)
+      : skipDNSName(bytes, signerStart, context);
     return end >= 0 && end < rdEnd;
   }
   // KEY (25), DS (43), DNSKEY (48) and URI (256) all need at least their 4-byte fixed header.
@@ -898,7 +968,7 @@ function validateRData(bytes, type, rrClass, rdataOffset, rdEnd, context) {
     return rdEnd - rdataOffset >= 4;
   }
   if (type === 47) {
-    const pos = readName(rdataOffset);
+    const pos = skipUncompressedDNSName(bytes, rdataOffset, rdEnd, context);
     return pos >= 0 && pos < rdEnd && validateTypeBitmap(bytes, pos, rdEnd);
   }
   if (type === 50) {
@@ -921,25 +991,91 @@ function validateRData(bytes, type, rrClass, rdataOffset, rdEnd, context) {
   }
   if (type === 64 || type === 65) {
     if (rdataOffset + 2 > rdEnd) return false;
-    let pos = readName(rdataOffset + 2);
+    const svcPriority = (bytes[rdataOffset] << 8) | bytes[rdataOffset + 1];
+    let pos = skipUncompressedDNSName(bytes, rdataOffset + 2, rdEnd, context);
     if (pos < 0 || pos > rdEnd) return false;
     let lastKey = -1;
+    const svcParamKeys = new Set();
+    let mandatoryValueOffset = -1;
+    let mandatoryValueLength = 0;
+    let hasNoDefaultAlpn = false;
+
     while (pos < rdEnd) {
       if (pos + 4 > rdEnd) return false;
       const key = (bytes[pos] << 8) | bytes[pos + 1];
       const valueLength = (bytes[pos + 2] << 8) | bytes[pos + 3];
       pos += 4;
-      if (key <= lastKey || pos + valueLength > rdEnd) return false;
+      const valueOffset = pos;
+      const valueEnd = valueOffset + valueLength;
+      if (key === 0xffff || key <= lastKey || valueEnd > rdEnd) return false;
       lastKey = key;
-      pos += valueLength;
+      svcParamKeys.add(key);
+
+      // AliasMode recipients ignore SvcParams. In ServiceMode, validate the
+      // registered wire formats defined by RFC 9460 while leaving unknown
+      // extension keys opaque and forward-compatible.
+      if (svcPriority !== 0) {
+        if (key === 0) {
+          // mandatory is a non-empty list of strictly increasing 16-bit keys.
+          if (valueLength === 0 || (valueLength & 1) !== 0) return false;
+          mandatoryValueOffset = valueOffset;
+          mandatoryValueLength = valueLength;
+        } else if (key === 1) {
+          // alpn is one or more non-empty length-prefixed protocol IDs.
+          if (valueLength === 0) return false;
+          let itemOffset = valueOffset;
+          while (itemOffset < valueEnd) {
+            const itemLength = bytes[itemOffset++];
+            if (itemLength === 0 || itemOffset + itemLength > valueEnd) return false;
+            itemOffset += itemLength;
+          }
+          if (itemOffset !== valueEnd) return false;
+        } else if (key === 2) {
+          // no-default-alpn is empty and requires an alpn parameter.
+          if (valueLength !== 0) return false;
+          hasNoDefaultAlpn = true;
+        } else if (key === 3) {
+          // port is a single 16-bit unsigned integer.
+          if (valueLength !== 2) return false;
+        } else if (key === 4) {
+          // ipv4hint is a non-empty sequence of four-octet addresses.
+          if (valueLength === 0 || (valueLength & 3) !== 0) return false;
+        } else if (key === 6) {
+          // ipv6hint is a non-empty sequence of sixteen-octet addresses.
+          if (valueLength === 0 || (valueLength & 15) !== 0) return false;
+        }
+      }
+
+      pos = valueEnd;
+    }
+
+    if (svcPriority !== 0) {
+      if (hasNoDefaultAlpn && !svcParamKeys.has(1)) return false;
+      if (mandatoryValueOffset !== -1) {
+        let previousMandatoryKey = -1;
+        const mandatoryValueEnd = mandatoryValueOffset + mandatoryValueLength;
+        for (let offset = mandatoryValueOffset; offset < mandatoryValueEnd; offset += 2) {
+          const mandatoryKey = (bytes[offset] << 8) | bytes[offset + 1];
+          if (mandatoryKey === 0 || mandatoryKey <= previousMandatoryKey || !svcParamKeys.has(mandatoryKey)) return false;
+          previousMandatoryKey = mandatoryKey;
+        }
+      }
     }
     return true;
   }
   if (type === 257) {
     if (rdataOffset + 2 > rdEnd) return false;
-    // RFC 8659 section 4.1.1: the tag is 1 to 15 octets long.
+    // RFC 8659 section 4.1: Tag Length is one octet (1-255); tags are ASCII letters/digits.
     const tagLength = bytes[rdataOffset + 1];
-    return tagLength >= 1 && tagLength <= 15 && rdataOffset + 2 + tagLength <= rdEnd;
+    const tagEnd = rdataOffset + 2 + tagLength;
+    if (tagLength === 0 || tagEnd > rdEnd) return false;
+    for (let pos = rdataOffset + 2; pos < tagEnd; pos++) {
+      const ch = bytes[pos];
+      if (!((ch >= 0x30 && ch <= 0x39) || (ch >= 0x41 && ch <= 0x5a) || (ch >= 0x61 && ch <= 0x7a))) {
+        return false;
+      }
+    }
+    return true;
   }
   if (type === 52 || type === 53) {
     return rdEnd - rdataOffset >= 3;
@@ -970,6 +1106,8 @@ function validateTypeBitmap(bytes, offset, end) {
     const window = bytes[pos++];
     const length = bytes[pos++];
     if (window <= previousWindow || length < 1 || length > 32 || pos + length > end) return false;
+    // RFC 4034 section 4.1.2 (also used by NSEC3) requires trailing zero octets to be omitted.
+    if (bytes[pos + length - 1] === 0) return false;
     previousWindow = window;
     pos += length;
   }
@@ -988,7 +1126,6 @@ function writeUint32(bytes, offset, value) {
   bytes[offset + 3] = value & 0xff;
 }
 function restoreQuestionCase(target, query) {
-  const lower = (v) => (v >= 65 && v <= 90 ? v + 32 : v);
   const maxLen = Math.min(query.length, target.length);
   let offset = DNS_HEADER_BYTES;
   while (offset < maxLen) {
@@ -997,7 +1134,9 @@ function restoreQuestionCase(target, query) {
     if ((len & 0xc0) !== 0 || target[offset] !== len) return;
     if (offset + 1 + len > maxLen) return;
     for (let i = offset + 1; i <= offset + len; i++) {
-      if (lower(query[i]) !== lower(target[i])) return;
+      const q = query[i];
+      const t = target[i];
+      if ((q >= 65 && q <= 90 ? q + 32 : q) !== (t >= 65 && t <= 90 ? t + 32 : t)) return;
     }
     for (let i = offset + 1; i <= offset + len; i++) target[i] = query[i];
     offset += 1 + len;
@@ -1048,22 +1187,35 @@ const EDGE_LOOKUP_TIMED_OUT = Symbol('edge-lookup-timed-out');
 // late is dropped: its result is a plain object, so nothing needs releasing.
 async function getEdgeCache(key, queryID, origin, queryBytes) {
   let timer = null;
+  const controller = new AbortController();
   const timedOut = new Promise((resolve) => {
-    timer = setTimeout(() => resolve(EDGE_LOOKUP_TIMED_OUT), CONFIG.EDGE_CACHE_LOOKUP_TIMEOUT_MS);
+    timer = setTimeout(() => {
+      controller.abort('edge-lookup-timeout');
+      resolve(EDGE_LOOKUP_TIMED_OUT);
+    }, CONFIG.EDGE_CACHE_LOOKUP_TIMEOUT_MS);
   });
   try {
-    const hit = await Promise.race([lookupEdgeCache(key, queryID, origin, queryBytes), timedOut]);
+    const hit = await Promise.race([
+      lookupEdgeCache(key, queryID, origin, queryBytes, controller.signal),
+      timedOut
+    ]);
     return hit === EDGE_LOOKUP_TIMED_OUT ? null : hit;
   } finally {
     clearTimeout(timer);
   }
 }
-async function lookupEdgeCache(key, queryID, origin, queryBytes) {
+async function lookupEdgeCache(key, queryID, origin, queryBytes, signal = null) {
   try {
     const cache = caches.default;
     const cacheKey = makeEdgeCacheRequest(origin, key);
     const hit = await cache.match(cacheKey);
     if (!hit) return null;
+    // Cache.match() itself has no AbortSignal parameter. If it resolves after the overall
+    // lookup deadline, cancel its body immediately instead of starting a late read.
+    if (signal?.aborted) {
+      discardBody(hit);
+      return null;
+    }
     if (hit.status !== 200 || !isDNSMessageContentType(hit.headers.get('content-type'))) {
       discardBody(hit);
       return null;
@@ -1090,7 +1242,8 @@ async function lookupEdgeCache(key, queryID, origin, queryBytes) {
     const body = (await readCappedBody(
       hit,
       CONFIG.MAX_UPSTREAM_DNS_MESSAGE_BYTES,
-      () => new Error('L2 cache entry too large')
+      () => new Error('L2 cache entry too large'),
+      signal
     )).buffer;
     // Cache values are stored with their DNS transaction ID zeroed. Recheck the full
     // DNS structure, matching question, and effective DNS TTL to avoid serving corrupt
@@ -1158,7 +1311,25 @@ async function allowDNSRequest(ip, env) {
 // non-IP values are returned unchanged.
 function rateLimitKey(ip) {
   if (!ip.includes(':')) return ip;
-  const halves = ip.split('%', 1)[0].split('::');
+  let address = ip.split('%', 1)[0];
+
+  // IPv4-mapped IPv6 addresses have the same client identity as their embedded IPv4 address.
+  // Convert a dotted-decimal tail to two 16-bit groups before expanding the IPv6 address.
+  const lastColon = address.lastIndexOf(':');
+  const dottedTail = address.slice(lastColon + 1);
+  if (dottedTail.includes('.')) {
+    const octets = dottedTail.split('.');
+    if (
+      octets.length !== 4
+      || !octets.every((part) => /^(?:0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255)
+    ) return ip;
+    const [a, b, c, d] = octets.map(Number);
+    const high = ((a << 8) | b).toString(16);
+    const low = ((c << 8) | d).toString(16);
+    address = `${address.slice(0, lastColon + 1)}${high}:${low}`;
+  }
+
+  const halves = address.split('::');
   if (halves.length > 2) return ip;
   const head = halves[0] ? halves[0].split(':') : [];
   let groups = head;
@@ -1169,7 +1340,14 @@ function rateLimitKey(ip) {
     groups = [...head, ...new Array(fill).fill('0'), ...tail];
   }
   if (groups.length !== 8 || !groups.every((g) => /^[0-9a-f]{1,4}$/i.test(g))) return ip;
-  return `${groups.slice(0, 4).map((g) => g.toLowerCase().replace(/^0+(?=.)/, '')).join(':')}::/64`;
+  const words = groups.map((group) => Number.parseInt(group, 16));
+
+  // Keep IPv4-mapped addresses in the same bucket as their ordinary IPv4 spelling. Grouping
+  // them by /64 would collapse every mapped IPv4 client into the same all-zero /64 bucket.
+  if (words.slice(0, 5).every((word) => word === 0) && words[5] === 0xffff) {
+    return [words[6] >>> 8, words[6] & 0xff, words[7] >>> 8, words[7] & 0xff].join('.');
+  }
+  return `${words.slice(0, 4).map((word) => word.toString(16)).join(':')}::/64`;
 }
 function localRateLimit(ip) {
   const now = Date.now();
@@ -1223,7 +1401,7 @@ function getHealthSnapshot() {
     upstreamStrategy: 'parallel-race',
     cache: {
       l1: 'in-memory LRU',
-      l2: CONFIG.EDGE_CACHE_ENABLED ? 'Cloudflare Cache API (data-center-local)' : 'disabled',
+      l2: 'Cloudflare Cache API (data-center-local)',
       localMaxEntries: CONFIG.MAX_CACHE_ENTRIES,
       localMaxBytes: CONFIG.MAX_CACHE_BYTES,
       localMaxTTLSeconds: CONFIG.LOCAL_CACHE_MAX_TTL_SECONDS,
@@ -1255,15 +1433,15 @@ function textResponse(text, status, headers = {}) {
 function jsonResponse(data, headers = {}) {
   return new Response(JSON.stringify(data), {
     status: 200,
-    headers: {
-      'content-type': 'application/json; charset=utf-8',
-      ...NOSNIFF,
-      ...headers
-    }
+    headers: { ...JSON_HEADERS, ...headers }
   });
 }
 function taggedError(message, props) {
-  return Object.assign(new Error(message), props);
+  const error = Object.assign(new Error(message), props);
+  if (Number.isInteger(props?.status)) {
+    CLIENT_ERRORS.add(error);
+  }
+  return error;
 }
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
@@ -1395,7 +1573,7 @@ function serializeForScript(value) {
 
 const DASHBOARD_I18N = {
     en: {
-        main: 'Secure DNS over HTTPS', sub: 'Edge Resolve Network • Parallel DoH Resolution',
+        pageTitle: 'Secure DNS over HTTPS (DoH) Pro', main: 'Secure DNS over HTTPS', sub: 'Edge Resolve Network • Parallel DoH Resolution',
         urlL: 'Endpoint URL', cpT: 'COPY ENDPOINT', copied: 'LINK CAPTURED!', tabC: 'Chrome / Brave / Edge', tabF: 'Firefox', tabM: 'Android / iOS',
         cH: 'Setup for Chromium Browsers', cL: '<p>1. Open Browser <b>Settings</b> and type "DNS" in the search box.</p><p>2. Select <b>Security</b> &gt; Scroll to <b>Use Secure DNS</b>.</p><p>3. Choose <b>"With Custom"</b> provider.</p><p>4. Paste your DoH endpoint URL from the copy-box above.</p><p>5. Test by visiting a DNS-restricted website.</p>',
         fH: 'Setup for Firefox', fL: '<p>1. Open Firefox <code>Settings</code> and scroll down to <b>Network Settings</b>.</p><p>2. Click <b>Settings...</b> and check <b>"Enable DNS over HTTPS"</b> at the bottom.</p><p>3. Set provider to <b>Custom</b> and paste your unique URL.</p><p>4. Select <b>"Max Protection"</b> for stronger browser-level DNS privacy.</p>',
@@ -1406,7 +1584,7 @@ const DASHBOARD_I18N = {
         curL: 'ENGLISH'
     },
     fa: {
-        main: 'سرویس امن DNS بر روی HTTPS', sub: 'پاسخگویی همزمان با سه سرور DNS و انتخاب اولین پاسخ معتبر',
+        pageTitle: 'سرویس امن DNS بر روی HTTPS (DoH) Pro', main: 'سرویس امن DNS بر روی HTTPS', sub: 'پاسخگویی همزمان با سه سرور DNS و انتخاب اولین پاسخ معتبر',
         urlL: 'آدرس مستقیم سرور شما (DoH)', cpT: 'کپی آدرس هوشمند', copied: 'لینک کپی شد!', tabC: 'خانواده کروم', tabF: 'فایرفاکس', tabM: 'اندروید / آیفون',
         cH: 'تنظیمات در کروم، اج و بریو', cL: '<p>۱. در تنظیمات مرورگر کلمه DNS را جستجو کنید.</p><p>۲. وارد بخش Security شوید.</p><p>۳. گزینه «Use Secure DNS» را انتخاب کنید.</p><p>۴. آدرس سرور را در فیلد Custom وارد کنید.</p><p>۵. با جستجوی یک سایت محدود، نتیجه را تست کنید.</p>',
         fH: 'تنظیمات در مرورگر فایرفاکس', fL: '<p>۱. در فایرفاکس وارد Settings شوید و DNS over HTTPS را جستجو کنید.</p><p>۲. گزینه Custom را انتخاب کنید.</p><p>۳. URL سرویس DoH را وارد کنید.</p><p>۴. برای حداکثر محافظت، گزینه Max Protection را فعال کنید.</p>',
@@ -1417,14 +1595,14 @@ const DASHBOARD_I18N = {
         curL: 'فارسی (FA)'
     },
     zh: {
-        main: 'Secure DoH 安全加密中心', sub: '基于边缘节点的三路并行 DNS 解析',
+        pageTitle: 'Secure DoH 安全加密中心', main: 'Secure DoH 安全加密中心', sub: '基于边缘节点的三路并行 DNS 解析',
         urlL: 'DoH 配置终端', cpT: '复制配置地址', copied: '已复制!', tabC: 'Chromium 引擎', tabF: 'Firefox 火狐', tabM: '安卓与 iOS',
         cH: 'Chromium 浏览器设置', cL: '<p>1. 进入浏览器“设置”，搜索“安全 DNS”。</p><p>2. 进入“使用安全 DNS”选项。</p><p>3. 选择“自定义 (Custom)”。</p><p>4. 把当前 Worker 的 URL 粘贴进去。</p><p>5. 访问被拦截的网站做功能验证。</p>',
         fH: '火狐浏览器配置指南', fL: '<p>1. 在火狐“设置”中搜索 DNS over HTTPS。</p><p>2. 选择“自定义提供商”。</p><p>3. 输入 DoH 服务地址。</p><p>4. 选择“Max Protection”提升增强隐私。</p>',
-        mH: '移动端解析说明', mD: '安卓的 Private DNS 通常需要 DoT 主机名；若要使用此 DoH 服务器，请参考以下方式:',
-        mL: '<p><b>浏览器设置:</b> 直接在安卓或苹果手机的浏览器中配置最稳定。</p><p><b>应用设置:</b> 推荐使用 <b>Intra</b> 或 <b>RethinkDNS</b>，并将 DNS 类型切换为 DoH。</p>',
+        mH: '移动端解析说明', mD: '安卓的 Private DNS 通常需要 DoT 主机名；若要使用此 DoH 服务器，请参考以下方式：',
+        mL: '<p><b>浏览器设置：</b> 直接在安卓或苹果手机的浏览器中配置最稳定。</p><p><b>应用设置：</b> 推荐使用 <b>Intra</b> 或 <b>RethinkDNS</b>，并将 DNS 类型切换为 DoH。</p>',
         whyH: '为什么建议先在浏览器配置?',
-        whyT: '<p>Chromium 系列浏览器和 Firefox 内置了自己的 DoH 客户端，可直接使用本项目基于 <b>Port 443</b> 的地址，因此浏览器端配置最简单、最可靠。</p><p><b>系统级设置各不相同:</b> 安卓的 Private DNS 选项需要 <b>DoT / 853 端口</b> 的主机名，而不接受完整 HTTPS 地址。Windows 11 与苹果设备也能通过 DoH 模板或描述文件使用 DoH，但设置较为复杂。</p>',
+        whyT: '<p>Chromium 系列浏览器和 Firefox 内置了自己的 DoH 客户端，可直接使用本项目基于 <b>Port 443</b> 的地址，因此浏览器端配置最简单、最可靠。</p><p><b>系统级设置各不相同：</b> 安卓的 Private DNS 选项需要 <b>DoT / 853 端口</b> 的主机名，而不接受完整 HTTPS 地址。Windows 11 与苹果设备也能通过 DoH 模板或描述文件使用 DoH，但设置较为复杂。</p>',
         curL: '简体中文'
     }
 };
@@ -1445,12 +1623,13 @@ function setLangMenu(open) {
     $('langMenu').hidden = !open;
     $('langToggle').setAttribute('aria-expanded', String(open));
 }
-function changeLang(c) {
+function changeLang(c, persist = true) {
     if (!isLanguage(c)) c = 'en';
     activeLang = c;
-    try { localStorage.setItem(LANG_KEY, c); } catch (_) {}
+    if (persist) { try { localStorage.setItem(LANG_KEY, c); } catch (_) {} }
     const l = I18N[c];
     document.documentElement.lang = c;
+    document.title = l.pageTitle;
     document.body.classList.toggle('lang-fa', c === 'fa');
     $('currentLang').innerText = l.curL;
     $('mainTitle').innerText = l.main;
@@ -1514,7 +1693,7 @@ document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') setLangMenu(false);
 });
 $('copyBtn').addEventListener('click', copyURL);
-changeLang(getStoredLanguage());
+changeLang(getStoredLanguage(), false);
 `;
 let uiHeadersPromise = null;
 async function sha256Source(text) {
@@ -1562,7 +1741,7 @@ function buildUIHtml(origin) {
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Secure DNS over HTTPS (DoH) Pro</title>
+    <title>${escapeHtml(en.pageTitle)}</title>
     <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🛡️</text></svg>">
     <style>${UI_STYLE}</style>
 </head>

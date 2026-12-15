@@ -21,13 +21,17 @@ function paddedQuery(id, name, total) {
   ]);
 }
 function answerFor(q, ip='1.2.3.4', ttl=60, rcode=0) {
-  const b = [...q];
+  // Queries may carry OPT in the additional section. A response must place its answer
+  // records before that section, rather than blindly appending them after the query bytes.
+  const questionEnd = dns.skipDNSName(q, 12) + 4;
+  const b = [...q.slice(0, questionEnd)];
   b[2]=0x81; b[3]=rcode;
-  if (rcode===0) {
-    b[7]=1;
-    b.push(0xc0,0x0c,0,1,0,1,(ttl>>>24)&255,(ttl>>>16)&255,(ttl>>>8)&255,ttl&255,0,4,...ip.split('.').map(Number));
-  }
-  return Uint8Array.from(b);
+  const answers = rcode === 0
+    ? [0xc0,0x0c,0,1,0,1,(ttl>>>24)&255,(ttl>>>16)&255,(ttl>>>8)&255,ttl&255,0,4,...ip.split('.').map(Number)]
+    : [];
+  b[6] = 0;
+  b[7] = answers.length ? 1 : 0;
+  return Uint8Array.from([...b, ...answers, ...q.slice(questionEnd)]);
 }
 let upstreamCalls = 0;
 let mode = 'ok';
@@ -36,7 +40,7 @@ globalThis.caches = { default: {
   async match(req) { return cacheStore.get(req.url)?.clone(); },
   async put(req, res) { cacheStore.set(req.url, res.clone()); }
 }};
-globalThis.fetch = async (url, opts={}) => {
+globalThis.fetch = async (_url, opts={}) => {
   upstreamCalls++;
   const body = new Uint8Array(opts.body);
   if (mode === 'fail') throw new Error('upstream down');
@@ -92,8 +96,16 @@ for (const [path, method] of [['/health','POST'],['/','PUT'],['/index.html','DEL
   assert.equal(r.headers.get('allow'),'GET, HEAD',`${method} ${path}`);
   assert.equal(r.headers.get('x-content-type-options'),'nosniff',`${method} ${path}`);
 }
-r = await worker.fetch(req('/health',{method:'HEAD'})); assert.equal(r.status,200);
-r = await worker.fetch(req('/',{method:'HEAD'})); assert.equal(r.status,200);
+r = await worker.fetch(req('/health',{method:'HEAD'}));
+assert.equal(r.status,200); assert.equal(r.body,null,'HEAD /health must not return a body');
+assert.equal(r.headers.get('content-type'),'application/json; charset=utf-8');
+assert.equal(r.headers.get('cache-control'),'no-store');
+r = await worker.fetch(req('/',{method:'HEAD'}));
+assert.equal(r.status,200); assert.equal(r.body,null,'HEAD / must not return a body');
+assert.match(r.headers.get('content-type') || '', /^text\/html/i);
+assert.ok(r.headers.get('content-security-policy'),'HEAD / must retain the GET security headers');
+r = await worker.fetch(req('/index.html',{method:'HEAD'}));
+assert.equal(r.status,200); assert.equal(r.body,null,'HEAD /index.html must not return a body');
 // Disallowed methods are rejected before the rate-limit binding is consulted; a parsed-but-invalid POST still is.
 {
   let limiterCalls=0;
@@ -109,7 +121,7 @@ upstreamCalls=0; mode='ok';
 const ctx = { jobs: [], waitUntil(p){ this.jobs.push(p); } };
 r = await worker.fetch(req('/dns-query',{method:'POST',headers:{'CF-Connecting-IP':'4','content-type':'application/dns-message'},body:q1}), rateOK, ctx);
 await Promise.all(ctx.jobs); assert.equal(r.status,200); assert.equal(r.headers.get('content-type'),'application/dns-message');
-let out = new Uint8Array(await r.arrayBuffer()); assert.equal((out[0]<<8)|out[1],0x1234); assert.equal(upstreamCalls,3);
+let out = new Uint8Array(await r.arrayBuffer()); assert.equal((out[0]<<8)|out[1],0x1234); assert.equal(upstreamCalls,3); assert.equal(r.headers.get('x-edge-cache'),'MISS');
 r = await worker.fetch(req('/dns-query',{method:'POST',headers:{'CF-Connecting-IP':'5','content-type':'application/dns-message'},body:query(0x5678,'EXAMPLE.COM')}), rateOK); assert.equal(r.status,200); assert.equal(r.headers.get('x-cache'),'L1-HIT'); assert.equal(upstreamCalls,3);
 out=new Uint8Array(await r.arrayBuffer()); assert.equal((out[0]<<8)|out[1],0x5678);
 const b64=Buffer.from(query(0x9abc,'example.com')).toString('base64url');
@@ -139,6 +151,12 @@ r=await worker.fetch(req('/dns-query?dns=%%%',{method:'GET',headers:{'CF-Connect
   r = await worker.fetch(req('/dns-query?dns='+maxB64,{method:'GET',headers:{'CF-Connecting-IP':'max-get'}}), rateOK);
   assert.equal(r.status,200); assert.equal(r.headers.get('x-cache'),'MISS');
   out=new Uint8Array(await r.arrayBuffer()); assert.equal((out[0]<<8)|out[1],0x7790);
+  assert.equal(cacheStore.size,0,'a response with OPT must not be written to the L2 Cache API');
+  assert.equal(dns.APP_STATE.cache.size,0,'a response with OPT must not enter the L1 cache');
+  const repeatB64 = Buffer.from(paddedQuery(0x7792, 'boundary.example', 4096)).toString('base64url');
+  r = await worker.fetch(req('/dns-query?dns='+repeatB64,{method:'GET',headers:{'CF-Connecting-IP':'max-get-repeat'}}), rateOK);
+  assert.equal(r.status,200); assert.equal(r.headers.get('x-cache'),'MISS');
+  assert.equal(upstreamCalls,6,'a repeat OPT query must resolve upstream instead of hitting either cache');
   const overB64 = Buffer.from(paddedQuery(0x7791, 'boundary.example', 4097)).toString('base64url');
   r = await worker.fetch(req('/dns-query?dns='+overB64,{method:'GET',headers:{'CF-Connecting-IP':'over-get'}}), rateOK);
   assert.equal(r.status,413);
@@ -335,12 +353,16 @@ for (const [lang, copy] of Object.entries(table)) {
   }
 }
 const escapeText = (v) => v.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
-for (const key of ['main', 'sub', 'urlL', 'cpT', 'tabC', 'tabF', 'tabM', 'cH', 'fH', 'mH', 'mD', 'whyH', 'curL']) {
+for (const key of ['pageTitle', 'main', 'sub', 'urlL', 'cpT', 'tabC', 'tabF', 'tabM', 'cH', 'fH', 'mH', 'mD', 'whyH', 'curL']) {
   assert.ok(uiHtml.includes(escapeText(en[key])), `static markup must render the English ${key}`);
 }
 // The language menu is generated from the same table, so its labels match the button text for each language.
 const menuLabels = [...uiHtml.matchAll(/data-lang="([a-z]+)"[^>]*>([^<]*)<\/button>/g)].map((m) => [m[1], m[2]]);
 assert.deepEqual(menuLabels, Object.keys(table).map((lang) => [lang, escapeText(table[lang].curL)]), 'language menu labels must come from the table');
+assert.ok(uiHtml.includes(`<title>${escapeText(en.pageTitle)}</title>`), 'the document title must render the English pageTitle');
+assert.match(uiScript, /document\.title = l\.pageTitle;/, 'changing language must also change the document title');
+assert.match(uiScript, /changeLang\(getStoredLanguage\(\), false\);/, 'loading the page must not store a language choice');
+assert.match(uiScript, /if \(persist\) \{ try \{ localStorage\.setItem/, 'only an explicit choice may be stored');
 for (const key of ['cL', 'fL', 'mL', 'whyT']) {
   assert.ok(uiHtml.includes(en[key]), `static markup must render the English ${key} HTML`);
 }
@@ -364,7 +386,8 @@ assert.equal(r.status,200); assert.equal(r.headers.get('x-cache'),'L1-HIT'); ass
 out=new Uint8Array(await r.arrayBuffer()); assert.equal((out[0]<<8)|out[1],0x778c);
 dns.clearLocalCache();
 // A failing client body stream must not leak its internal error text.
-const brokenBody=new ReadableStream({start(controller){controller.error(new Error('internal-secret-boom'));}});
+const streamError=new Error('internal-secret-boom'); streamError.status=418;
+const brokenBody=new ReadableStream({start(controller){controller.error(streamError);}});
 r=await worker.fetch(req('/dns-query',{method:'POST',headers:{'CF-Connecting-IP':'broken-body','content-type':'application/dns-message'},body:brokenBody,duplex:'half'}),rateOK);
 assert.equal(r.status,400); assert.equal(await r.text(),'Invalid DNS query');
 // Every non-dashboard response carries nosniff.
@@ -381,11 +404,44 @@ assert.equal((await v6(1)).status,200); assert.equal((await v6(2)).status,200); 
 assert.equal(dns.APP_STATE.throttle.size,1);
 r=await worker.fetch(req('/dns-query',{method:'POST',headers:{'CF-Connecting-IP':'2001:db8:9:a::1','content-type':'application/dns-message'},body:q1}));
 assert.equal(r.status,200);
+// IPv4-mapped IPv6 spellings share the ordinary IPv4 bucket instead of creating aliases.
+dns.APP_STATE.throttle.clear();
+const mappedV4=(ip)=>worker.fetch(req('/dns-query',{method:'POST',headers:{'CF-Connecting-IP':ip,'content-type':'application/dns-message'},body:q1}));
+assert.equal((await mappedV4('192.0.2.1')).status,200);
+assert.equal((await mappedV4('::ffff:192.0.2.1')).status,200);
+assert.equal((await mappedV4('0:0:0:0:0:ffff:c000:201')).status,429);
+assert.equal(dns.APP_STATE.throttle.size,1);
+assert.equal((await mappedV4('192.0.2.2')).status,200,'a different mapped IPv4 client gets its own bucket');
 dns.CONFIG.RATE_LIMIT_MAX_REQUESTS=prevMax; dns.APP_STATE.throttle.clear(); dns.clearLocalCache();
 // ---- Paths the earlier scenarios did not reach ----
 // A base64url value of an impossible length is a client error, not a crash.
 r = await worker.fetch(req('/dns-query?dns=A',{method:'GET',headers:{'CF-Connecting-IP':'b64-length'}}), rateOK);
 assert.equal(r.status,400); assert.equal(await r.text(),'Invalid base64url DNS query');
+// A GET without the dns parameter is a client error, not a crash or an upstream call.
+upstreamCalls=0;
+r = await worker.fetch(req('/dns-query',{method:'GET',headers:{'CF-Connecting-IP':'b64-missing'}}), rateOK);
+assert.equal(r.status,400); assert.equal(await r.text(),'Missing dns query parameter'); assert.equal(upstreamCalls,0);
+// A query whose ARCOUNT promises an additional record that is cut off is refused before any cache or upstream work.
+{
+  const cutAdditional=Uint8Array.from([...query(0x7797,'cut-additional.example'),0,1]);
+  cutAdditional[11]=1;
+  upstreamCalls=0;
+  r=await worker.fetch(req('/dns-query',{method:'POST',headers:{'CF-Connecting-IP':'cut-additional','content-type':'application/dns-message'},body:cutAdditional}),rateOK);
+  assert.equal(r.status,400); assert.equal(await r.text(),'Malformed additional record in DNS query'); assert.equal(upstreamCalls,0);
+}
+// An empty chunk inside a streamed POST body is skipped, and the query still resolves.
+{
+  mode='ok'; upstreamCalls=0; dns.clearLocalCache(); cacheStore.clear();
+  const emptyChunkQ=query(0x7798,'empty-chunk.example');
+  const emptyChunkBody=new ReadableStream({start(controller){
+    controller.enqueue(emptyChunkQ.slice(0,7));
+    controller.enqueue(new Uint8Array(0));
+    controller.enqueue(emptyChunkQ.slice(7));
+    controller.close();
+  }});
+  r=await worker.fetch(req('/dns-query',{method:'POST',headers:{'CF-Connecting-IP':'empty-chunk','content-type':'application/dns-message'},body:emptyChunkBody,duplex:'half'}),rateOK);
+  assert.equal(r.status,200); out=new Uint8Array(await r.arrayBuffer()); assert.equal((out[0]<<8)|out[1],0x7798); assert.equal(upstreamCalls,3);
+}
 // A POST split into several chunks (still under the limit) is reassembled before parsing.
 mode='ok'; upstreamCalls=0; dns.clearLocalCache(); cacheStore.clear();
 const splitQ=query(0x7790,'split-body.example');
@@ -468,6 +524,62 @@ dns.clearLocalCache(); cacheStore.clear();
   }
   dns.clearLocalCache(); cacheStore.clear();
 }
+// A stalled Cache API response-body read must be cancelled when the L2 lookup deadline expires.
+{
+  dns.clearLocalCache(); cacheStore.clear(); mode='ok'; upstreamCalls=0;
+  const previousLookupTimeout=dns.CONFIG.EDGE_CACHE_LOOKUP_TIMEOUT_MS;
+  const realCachesForStalledBody=globalThis.caches;
+  let bodyCancelled=false;
+  dns.CONFIG.EDGE_CACHE_LOOKUP_TIMEOUT_MS=20;
+  globalThis.caches={default:{
+    match:async()=>new Response(new ReadableStream({
+      start(controller){controller.enqueue(new Uint8Array([1,2,3,4]));},
+      cancel(){bodyCancelled=true;}
+    }),{
+      status:200,
+      headers:{
+        'content-type':'application/dns-message',
+        'x-doh-stored-at':String(Date.now()),
+        'x-doh-ttl':'60'
+      }
+    }),
+    async put(){}
+  }};
+  try {
+    r=await worker.fetch(req('/dns-query',{method:'POST',headers:{'CF-Connecting-IP':'stalled-l2-body','content-type':'application/dns-message'},body:query(0x779b,'stalled-l2-body.example')}),rateOK);
+    assert.equal(r.status,200);
+    assert.equal(r.headers.get('x-cache'),'MISS');
+    assert.equal(upstreamCalls,3,'a stalled L2 body must fall through to upstream resolution');
+    for(let waited=0;!bodyCancelled && waited<200;waited+=5) await new Promise(resolve=>setTimeout(resolve,5));
+    assert.equal(bodyCancelled,true,'the abandoned L2 response body must be cancelled');
+  } finally {
+    globalThis.caches=realCachesForStalledBody;
+    dns.CONFIG.EDGE_CACHE_LOOKUP_TIMEOUT_MS=previousLookupTimeout;
+  }
+  dns.clearLocalCache(); cacheStore.clear();
+}
+
+// A cached lifetime starts when the upstream race starts, so a slow winning answer cannot keep an entry
+// past the TTL the upstream issued. The upstream here takes 300 ms, far more than the timing margin.
+{
+  dns.clearLocalCache(); cacheStore.clear(); upstreamCalls=0; mode='ok';
+  const ttlQ=query(0x779c,'ttl-from-race-start.example');
+  const delayedUpstream=globalThis.fetch;
+  globalThis.fetch=async(url,opts)=>{ await new Promise(resolve=>setTimeout(resolve,300)); return delayedUpstream(url,opts); };
+  const sentAt=Date.now();
+  try {
+    r=await worker.fetch(req('/dns-query',{method:'POST',headers:{'CF-Connecting-IP':'ttl-origin','content-type':'application/dns-message'},body:ttlQ}),rateOK);
+  } finally {
+    globalThis.fetch=delayedUpstream;
+  }
+  assert.equal(r.status,200);
+  const ttlEntry=dns.APP_STATE.cache.get(localKey(ttlQ));
+  assert.ok(ttlEntry,'the answer must be cached in L1');
+  const overrunMs=ttlEntry.expiresAt-sentAt-60_000;
+  assert.ok(overrunMs<=150,`cached lifetime overran the 60 s TTL by ${overrunMs} ms`);
+  dns.clearLocalCache(); cacheStore.clear();
+}
+
 // ---- Dashboard: self-contained, hash-pinned CSP, and every element the script reaches exists ----
 {
   const page = await worker.fetch(req('/'));
