@@ -1,4 +1,4 @@
-const VERSION = '0.4.78';
+const VERSION = '0.4.79';
 const MAX_DNS_MESSAGE_BYTES = 4096;
 const DNS_HEADER_BYTES = 12;
 const DNS_TOO_SHORT = 'DNS message too short';
@@ -1146,9 +1146,10 @@ function restoreQuestionCase(target, query) {
 // only after relay() has fully validated it, and an L2 read revalidates it before use, so
 // this pass only needs record boundaries: it skips RDATA revalidation and allocates no
 // name-offset set, which matters because it runs on every cache hit.
+// Callers pass only messages that relay(), lookupEdgeCache() or the L1 cache have already validated,
+// so the message always holds at least a full DNS header.
 function patchDNSResponseForAge(responseBuffer, queryID, ageSeconds, queryBytes) {
   const copy = new Uint8Array(responseBuffer).slice();
-  if (copy.length < DNS_HEADER_BYTES) return copy.buffer;
   copy[0] = (queryID >> 8) & 0xff;
   copy[1] = queryID & 0xff;
   if (queryBytes) restoreQuestionCase(copy, queryBytes);

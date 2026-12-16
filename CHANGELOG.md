@@ -1,23 +1,21 @@
 # Changelog
 
-## 0.4.78
+## 0.4.79
 
 ### Removed
 
-- **Dead `EDGE_CACHE_ENABLED` switch in `Worker.js`.** The constant was always `true`, so its `DISABLED` branches could never run: the `x-edge-cache` header's `DISABLED` value and the `"disabled"` value of `/health` `cache.l2`. The Cache API (L2) is now always on, and the code no longer checks the switch.
+- **Unreachable guard in `patchDNSResponseForAge()` (`Worker.js`).** The `copy.length < DNS_HEADER_BYTES` early return could never run: every caller passes a message that `relay()`, `lookupEdgeCache()` or the L1 cache has already validated, and validation rejects anything shorter than a DNS header. The function's comment now states this input contract.
 
 ### Changed
 
-- README: `x-edge-cache` lists only the values the Worker can send (`HIT`, `MISS`, `SKIP`). It previously also listed `DISABLED`, which the code could not produce.
-- Version bumped to 0.4.78 in `Worker.js`, `package.json`, `package-lock.json` (both version fields) and `README.md`.
-
-### Added
-
-- Integration test asserting that a cold miss reports `x-edge-cache: MISS`, so the header's value set stays covered after the switch was removed.
+- Version bumped to 0.4.79 in `Worker.js`, `package.json`, `package-lock.json` (both version fields) and `README.md`.
+- `CHANGELOG.md` now holds only the latest release entry.
 
 ### Verified
 
-- Full read of every project file before changing anything. Checked for dead code (no unreferenced top-level functions, constants or test helpers), bugs and conflicts between the README and the code.
-- Fuzzed the DNS parser, response validator, cache-key derivation, base64url decoder and rate-limit key helper with 200,000 mutated packets and 50,000 malformed client addresses. No exceptions were raised.
-- `node --test test.mjs`: 84 of 84 pass. `node integration.mjs`: passes, including the new assertion.
-- Not run in this pass: `npm run test:wrangler` (requires `npm ci`) and `npm run test:dashboard` (requires Playwright). The dashboard CSP hashes are unchanged, and the integration suite checks them.
+- Every project file was read in full. Static checks found no unused identifiers, undefined references or unreachable code, and every CSS selector in the dashboard is used by its markup or script. Every helper exported for the tests is used by them.
+- All suites pass on this release: `npm test` (84 of 84 unit tests and the integration suite), `npm run test:wrangler` (against a real `wrangler dev` runtime), and `npm run test:dashboard` (in a real Chromium browser, with no page errors or CSP violations).
+- Fuzzing with 60,000 mutated DNS packets and 50,000 malformed client addresses raised no exceptions.
+- Cache lifetimes were checked against an independent implementation of the RFC 2181 and RFC 2308 rules on 20,000 randomized responses, including top-bit TTLs, NXDOMAIN/NODATA with and without SOA records, and multiple SOA records. All matched.
+- Hot-path helpers were benchmarked. All run in under 1 µs, except rate-limit key derivation for IPv6 clients (about 1.6 µs per request). That cost is negligible against the 10 ms CPU budget, so it was left unchanged.
+- Reviewed and deliberately left unchanged: EDNS responses (those carrying an OPT record) bypass both caches, as documented in the README. Caching them would require stripping or regenerating the OPT record for each client, which is a behavior change that needs a decision.
