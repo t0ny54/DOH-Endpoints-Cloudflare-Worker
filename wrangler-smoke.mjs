@@ -46,10 +46,17 @@ const child = spawn(process.execPath, [
   env: { ...process.env },
   detached: process.platform !== 'win32'
 });
+// Only the most recent output is kept. A chatty or looping Wrangler must not grow this buffer
+// without limit, and the tail is what a start-up or probe failure needs to show.
+const MAX_LOG_CHARS = 64 * 1024;
 let logs = '';
 let earlyExit = null;
-child.stdout.on('data', (chunk) => { logs += chunk.toString(); });
-child.stderr.on('data', (chunk) => { logs += chunk.toString(); });
+const appendLog = (chunk) => {
+  logs += chunk.toString();
+  if (logs.length > MAX_LOG_CHARS) logs = logs.slice(-MAX_LOG_CHARS);
+};
+child.stdout.on('data', appendLog);
+child.stderr.on('data', appendLog);
 child.on('error', (err) => { earlyExit = `could not start Wrangler: ${err.message}`; });
 child.on('exit', (code, signal) => { earlyExit = `Wrangler exited early (code ${code}, signal ${signal})`; });
 async function waitForServer(timeoutMs = 20_000) {
@@ -126,6 +133,8 @@ async function stopWrangler() {
   }
 }
 
+// Keep the first failure. A cleanup error must not replace the probe failure that explains it.
+let outcome = null;
 try {
   const health = await (await waitForServer()).json();
   assert.equal(health.version, PKG_VERSION);
@@ -148,6 +157,13 @@ try {
   });
   assert.equal(wrongMethod.status, 405);
   console.log('WRANGLER DEV SMOKE TEST: PASS');
-} finally {
-  await stopWrangler();
+} catch (err) {
+  outcome = err;
 }
+try {
+  await stopWrangler();
+} catch (stopErr) {
+  if (outcome === null) outcome = stopErr;
+  else console.error(`Wrangler cleanup also failed: ${stopErr.message}`);
+}
+if (outcome !== null) throw outcome;

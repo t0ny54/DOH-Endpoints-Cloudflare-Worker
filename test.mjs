@@ -1123,6 +1123,20 @@ test('NSEC3 permits an empty type bitmap for empty non-terminals, while NSEC doe
     'RFC 6840 permits an empty NSEC3 bitmap for an empty non-terminal');
 });
 
+test('NSEC3 and NSEC3PARAM enforce defined flags and a non-empty next hash', () => {
+  const nsec3 = (flags, hashLength = 1) => [1, flags, 0, 1, 0, hashLength, ...Array(hashLength).fill(0xaa)];
+  assert.equal(answerAccepted(50, nsec3(0)), true, 'NSEC3 accepts zero flags');
+  assert.equal(answerAccepted(50, nsec3(1)), true, 'NSEC3 accepts the Opt-Out flag');
+  for (const flags of [0x02, 0x80, 0xff]) {
+    assert.equal(answerAccepted(50, nsec3(flags)), false, `NSEC3 rejects reserved flag bits 0x${flags.toString(16)}`);
+  }
+  assert.equal(answerAccepted(50, nsec3(0, 0)), false, 'NSEC3 requires a 1-255-octet next hash');
+
+  assert.equal(answerAccepted(51, [1, 0, 0, 1, 0]), true, 'NSEC3PARAM accepts zero flags');
+  assert.equal(answerAccepted(51, [1, 1, 0, 1, 0]), false, 'NSEC3PARAM rejects the unused Opt-Out flag');
+  assert.equal(answerAccepted(51, [1, 0x80, 0, 1, 0]), false, 'NSEC3PARAM rejects reserved flag bits');
+});
+
 test('NSEC and NSEC3 type bitmaps reject trailing zero octets', () => {
   assert.equal(answerAccepted(47, [...wwwName, 0, 1, 0x40]), true, 'NSEC accepts a canonical bitmap');
   assert.equal(answerAccepted(47, [...wwwName, 0, 1, 0]), false, 'NSEC rejects a zero final octet');
@@ -1238,6 +1252,59 @@ test('degraded-answer ties are broken by upstream configuration order, not arriv
   const tied = () => ({ rcode: 5, latencyMs: 10 });
   assert.equal(dns.isBetterDegraded(tied(), first, tied(), second), true);
   assert.equal(dns.isBetterDegraded(tied(), second, tied(), first), false);
+});
+
+test('degraded-answer ties follow the supplied race order for custom upstreams', async () => {
+  const realFetch = globalThis.fetch;
+  const realNow = Date.now;
+  const query = buildQuery(0x2a2a);
+  const first = makeNode('https://custom-race.test/first');
+  const second = makeNode('https://custom-race.test/second');
+  Date.now = () => 1_000;
+  globalThis.fetch = async (url) => {
+    const firstConfigured = String(url).endsWith('/first');
+    await new Promise((resolve) => setTimeout(resolve, firstConfigured ? 25 : 0));
+    return new Response(buildResponse(query, { rcode: 5 }), {
+      status: 200,
+      headers: { 'content-type': 'application/dns-message' }
+    });
+  };
+  try {
+    const result = await dns.resolveWithParallelRace([first, second], query, 0x2a2a);
+    assert.equal(result.url, first.url, 'the first configured upstream wins an exact tie even when it replies later');
+  } finally {
+    globalThis.fetch = realFetch;
+    Date.now = realNow;
+  }
+});
+test('parallel races track repeated resolver object references as separate attempts', async () => {
+  const realFetch = globalThis.fetch;
+  const realNow = Date.now;
+  const query = buildQuery(0x2b2b);
+  const repeatedNode = makeNode('https://custom-race.test/repeated');
+  let calls = 0;
+  let completed = 0;
+  Date.now = () => 1_000;
+  globalThis.fetch = async () => {
+    const attempt = calls++;
+    await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 25 : 0));
+    completed += 1;
+    return new Response(buildResponse(query, { rcode: 5 }), {
+      status: 200,
+      headers: { 'content-type': 'application/dns-message' }
+    });
+  };
+  try {
+    const result = await dns.resolveWithParallelRace(
+      [repeatedNode, repeatedNode], query, 0x2b2b
+    );
+    assert.equal(result.attempts, 2);
+    assert.equal(calls, 2);
+    assert.equal(completed, 2, 'the race must settle both attempts before selecting a degraded answer');
+  } finally {
+    globalThis.fetch = realFetch;
+    Date.now = realNow;
+  }
 });
 
 // Negative-caching rules as documented in README ("Two-level DNS cache").

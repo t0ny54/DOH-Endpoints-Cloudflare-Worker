@@ -1,4 +1,4 @@
-const VERSION = '0.4.79';
+const VERSION = '0.4.87';
 const MAX_DNS_MESSAGE_BYTES = 4096;
 const DNS_HEADER_BYTES = 12;
 const DNS_TOO_SHORT = 'DNS message too short';
@@ -286,13 +286,20 @@ async function readDNSPayload(req, url) {
     () => taggedError('DNS message too large', { status: 413 })
   );
 }
+// Throws the signal's abort reason as an Error. Abort reasons are often bare strings such as
+// 'timeout'; throwing a primitive loses the stack and breaks any code that reads err.message.
+function abortReason(signal) {
+  const reason = signal.reason;
+  if (reason instanceof Error) return reason;
+  return new DOMException(typeof reason === 'string' ? reason : 'Aborted', 'AbortError');
+}
 // makeTooLarge() supplies the error to throw when the body exceeds maxBytes, so each caller
 // keeps its own classification without a second try/catch.
 async function readCappedBody(source, maxBytes, makeTooLarge, signal = null) {
   const reader = source.body?.getReader();
   // Without a body there is no message to cap: an empty buffer is the whole answer.
   if (!reader) {
-    if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+    if (signal?.aborted) throw abortReason(signal);
     return new Uint8Array(0);
   }
   const chunks = [];
@@ -304,7 +311,7 @@ async function readCappedBody(source, maxBytes, makeTooLarge, signal = null) {
   if (signal?.aborted) {
     cancelReader(signal.reason);
     try { reader.releaseLock(); } catch (_) {}
-    throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+    throw abortReason(signal);
   }
   signal?.addEventListener('abort', onAbort, { once: true });
   try {
@@ -313,7 +320,7 @@ async function readCappedBody(source, maxBytes, makeTooLarge, signal = null) {
       // reader.cancel() resolves pending reads; check the signal before treating that as EOF.
       // This is also the only check inside the loop: nothing awaits between it and the next read,
       // so an abort cannot land in between.
-      if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+      if (signal?.aborted) throw abortReason(signal);
       if (done) break;
       if (value.byteLength === 0) continue;
       total += value.byteLength;
@@ -412,23 +419,27 @@ function parseDNSQuestion(bytes) {
 }
 async function resolveWithParallelRace(nodes, packet, expectedID) {
   if (!nodes.length) throw new Error('No upstreams configured');
+  // Use the configured list position as the attempt identity. A resolver object may
+  // appear more than once in a custom list, so using the node itself as a Map key can
+  // overwrite an in-flight attempt and let the race finish before every attempt settles.
   const controllers = new Map();
   const active = new Map();
   let fallback = null;
   let fallbackNode = null;
+  let fallbackIndex = -1;
   let nxdomain = null;
   let nxdomainDeadline = 0;
   // A truncated (TC) answer is incomplete. It is kept only if no complete answer arrives.
   let partial = null;
-  const startAttempt = (node) => {
+  const startAttempt = (node, index) => {
     const controller = new AbortController();
-    controllers.set(node, controller);
+    controllers.set(index, controller);
     const promise = relay(node, packet, expectedID, controller.signal)
-      .then((value) => ({ ok: true, node, value }))
-      .catch((error) => ({ ok: false, node, error }));
-    active.set(node, promise);
+      .then((value) => ({ ok: true, node, index, value }))
+      .catch((error) => ({ ok: false, node, index, error }));
+    active.set(index, promise);
   };
-  for (const node of nodes) startAttempt(node);
+  nodes.forEach(startAttempt);
   let graceTimer = null;
   const clearGrace = () => { if (graceTimer !== null) { clearTimeout(graceTimer); graceTimer = null; } };
   try {
@@ -444,7 +455,7 @@ async function resolveWithParallelRace(nodes, packet, expectedID) {
         result = await Promise.race(active.values());
       }
       if (!result) break; // grace window elapsed
-      active.delete(result.node);
+      active.delete(result.index);
       if (result.ok) {
         const value = result.value;
         if (value.usable && value.truncated) {
@@ -461,9 +472,12 @@ async function resolveWithParallelRace(nodes, packet, expectedID) {
           }
           continue;
         }
-        if (!fallback || isBetterDegraded(value, result.node, fallback, fallbackNode)) {
+        if (!fallback || isBetterDegraded(
+          value, result.node, fallback, fallbackNode, nodes, result.index, fallbackIndex
+        )) {
           fallback = value;
           fallbackNode = result.node;
+          fallbackIndex = result.index;
         }
       }
     }
@@ -477,18 +491,26 @@ async function resolveWithParallelRace(nodes, packet, expectedID) {
     abortAttempts(controllers, active);
   }
 }
-function isBetterDegraded(value, node, bestValue, bestNode) {
+function isBetterDegraded(
+  value,
+  node,
+  bestValue,
+  bestNode,
+  nodes = RESOLVER_NODES,
+  nodeIndex = nodes.indexOf(node),
+  bestNodeIndex = nodes.indexOf(bestNode)
+) {
   if (value.rcode !== bestValue.rcode) {
     if (value.rcode === 2) return true;
     if (bestValue.rcode === 2) return false;
   }
   if (node.score !== bestNode.score) return node.score > bestNode.score;
   if (value.latencyMs !== bestValue.latencyMs) return value.latencyMs < bestValue.latencyMs;
-  // Exact tie: the earlier-configured upstream wins, so the choice never depends on arrival order.
-  return RESOLVER_NODES.indexOf(node) < RESOLVER_NODES.indexOf(bestNode);
+  // Exact tie: the earlier-configured upstream wins, independent of response arrival order.
+  return nodeIndex < bestNodeIndex;
 }
 function abortAttempts(controllers, active) {
-  for (const node of active.keys()) controllers.get(node)?.abort('winner-selected');
+  for (const index of active.keys()) controllers.get(index)?.abort('winner-selected');
 }
 async function relay(node, packet, expectedID, signal) {
   const started = Date.now();
@@ -973,19 +995,23 @@ function validateRData(bytes, type, rrClass, rdataOffset, rdEnd, context) {
   }
   if (type === 50) {
     if (rdataOffset + 5 > rdEnd) return false;
+    // RFC 5155 defines only the least-significant Opt-Out flag; all other
+    // NSEC3 flag bits are reserved and must be zero.
+    if ((bytes[rdataOffset + 1] & 0xfe) !== 0) return false;
     let pos = rdataOffset + 5;
     const saltLength = bytes[rdataOffset + 4];
     if (pos + saltLength + 1 > rdEnd) return false;
     pos += saltLength;
     const hashLength = bytes[pos++];
-    if (pos + hashLength > rdEnd) return false;
+    // RFC 5155 requires a 1-255-octet Next Hashed Owner Name.
+    if (hashLength === 0 || pos + hashLength > rdEnd) return false;
     pos += hashLength;
     return pos < rdEnd
       ? validateTypeBitmap(bytes, pos, rdEnd)
       : true;
   }
   if (type === 51) {
-    if (rdataOffset + 5 > rdEnd) return false;
+    if (rdataOffset + 5 > rdEnd || bytes[rdataOffset + 1] !== 0) return false;
     const saltLength = bytes[rdataOffset + 4];
     return rdataOffset + 5 + saltLength === rdEnd;
   }
@@ -1657,6 +1683,8 @@ function tab(id, btn) {
         const on = b === btn;
         b.classList.toggle('is-active', on);
         b.setAttribute('aria-selected', String(on));
+        // Roving tabindex: only the selected tab is in the Tab sequence; arrow keys reach the others.
+        b.tabIndex = on ? 0 : -1;
     });
 }
 let copyTimer = null;
@@ -1680,8 +1708,25 @@ async function copyURL() {
     clearTimeout(copyTimer);
     copyTimer = setTimeout(() => { $('txtCopy').innerText = I18N[activeLang].cpT; }, 2000);
 }
-document.querySelectorAll('.tab-btn').forEach((btn) => {
+// WAI-ARIA tabs pattern: Left/Right wrap around, Home and End jump to the ends, and selection follows focus.
+const tabButtons = [...document.querySelectorAll('.tab-btn')];
+const nextTabIndex = (key, index) => {
+    const last = tabButtons.length - 1;
+    if (key === 'ArrowRight') return index === last ? 0 : index + 1;
+    if (key === 'ArrowLeft') return index === 0 ? last : index - 1;
+    if (key === 'Home') return 0;
+    if (key === 'End') return last;
+    return -1;
+};
+tabButtons.forEach((btn, index) => {
     btn.addEventListener('click', () => tab(btn.dataset.tab, btn));
+    btn.addEventListener('keydown', (e) => {
+        const next = nextTabIndex(e.key, index);
+        if (next < 0) return;
+        e.preventDefault();
+        tabButtons[next].focus();
+        tab(tabButtons[next].dataset.tab, tabButtons[next]);
+    });
 });
 document.querySelectorAll('.lang-option').forEach((btn) => {
     btn.addEventListener('click', () => changeLang(btn.dataset.lang));
@@ -1748,7 +1793,7 @@ function buildUIHtml(origin) {
 </head>
 <body>
     <div class="lang-switch">
-        <button type="button" id="langToggle" class="glass lang-btn" aria-haspopup="true" aria-expanded="false">
+        <button type="button" id="langToggle" class="glass lang-btn" aria-controls="langMenu" aria-expanded="false">
             🌐 <span id="currentLang">${escapeHtml(en.curL)}</span>
         </button>
         <div id="langMenu" class="glass lang-menu" hidden>
@@ -1770,8 +1815,8 @@ function buildUIHtml(origin) {
         <div class="tabs-wrap">
             <nav class="tabs" role="tablist">
                 <button type="button" id="btnC" class="tab-btn is-active" role="tab" aria-selected="true" aria-controls="chrome" data-tab="chrome">${escapeHtml(en.tabC)}</button>
-                <button type="button" id="btnF" class="tab-btn" role="tab" aria-selected="false" aria-controls="firefox" data-tab="firefox">${escapeHtml(en.tabF)}</button>
-                <button type="button" id="btnM" class="tab-btn" role="tab" aria-selected="false" aria-controls="mobile" data-tab="mobile">${escapeHtml(en.tabM)}</button>
+                <button type="button" id="btnF" class="tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="firefox" data-tab="firefox">${escapeHtml(en.tabF)}</button>
+                <button type="button" id="btnM" class="tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="mobile" data-tab="mobile">${escapeHtml(en.tabM)}</button>
             </nav>
             <section class="panels">
                 <div id="chrome" class="glass panel" role="tabpanel" aria-labelledby="btnC">

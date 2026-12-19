@@ -615,5 +615,13 @@ dns.clearLocalCache(); cacheStore.clear();
   assert.equal(classLists.filter((tokens) => tokens.includes('panel')).length, 3, 'exactly three tab panels');
   assert.match(html, /id="langMenu"[^>]*\shidden>/, 'language menu starts hidden');
   assert.match(html, /id="firefox"[^>]*\shidden>/, 'only the Chromium panel starts visible');
+  // Roving tabindex: only the selected tab is in the Tab sequence, and arrow keys reach the others.
+  assert.match(html, /id="btnC"[^>]*class="tab-btn is-active"[^>]*role="tab"/, 'the Chromium tab starts selected');
+  assert.match(html, /id="btnF"[^>]*tabindex="-1"/, 'a non-selected tab starts outside the Tab sequence');
+  assert.match(html, /id="btnM"[^>]*tabindex="-1"/, 'a non-selected tab starts outside the Tab sequence');
+  // The language control is a disclosure button, not a menu, so it must not announce aria-haspopup.
+  assert.doesNotMatch(html, /aria-haspopup/, 'aria-haspopup would promise menu keyboard behaviour that is not implemented');
+  assert.match(html, /id="langToggle"[^>]*aria-controls="langMenu"/, 'the language toggle must name the list it controls');
+  assert.match(uiScript, /ArrowRight|ArrowLeft|'Home'|'End'/, 'the tabs must implement the arrow, Home and End keys');
 }
 console.log('INTEGRATION TESTS: PASS');
