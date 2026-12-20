@@ -1433,3 +1433,11 @@ test('decodeBase64Url rejects padding, impossible lengths and foreign characters
     assert.equal(caught.status, 400, `${JSON.stringify(bad)} must carry status 400`);
   }
 });
+
+test('decodeBase64Url rejects non-zero unused pad bits instead of accepting aliases', () => {
+  assert.deepEqual(dns.decodeBase64Url('AA'), Uint8Array.of(0));
+  assert.deepEqual(dns.decodeBase64Url('AAA'), Uint8Array.of(0, 0));
+  for (const bad of ['AB', 'AAC']) {
+    assert.throws(() => dns.decodeBase64Url(bad), (err) => err?.status === 400, bad);
+  }
+});

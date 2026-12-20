@@ -1,4 +1,4 @@
-const VERSION = '0.4.87';
+const VERSION = '0.4.97';
 const MAX_DNS_MESSAGE_BYTES = 4096;
 const DNS_HEADER_BYTES = 12;
 const DNS_TOO_SHORT = 'DNS message too short';
@@ -11,6 +11,8 @@ const NO_STORE = { 'cache-control': 'no-store' };
 const NOSNIFF = { 'x-content-type-options': 'nosniff' };
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', ...NOSNIFF };
 const DNS_MEDIA_TYPE = 'application/dns-message';
+const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
+const BASE64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 const CONFIG = {
   DNS_PATH: '/dns-query',
   EDGE_CACHE_PATH: '/__doh-cache/v1',
@@ -169,7 +171,7 @@ async function handleDNS(req, url, ctx) {
     const result = await resolveWithParallelRace(RESOLVER_NODES, payload, id);
     // relay() already computed the cache TTL during its single-pass analysis.
     const ttlSeconds = result.cacheTTL;
-    if (ttlSeconds > 0) {
+    if (ttlSeconds > 0 && ageSecondsSince(storedAt) < ttlSeconds) {
       // The buffer is private to this job (fresh from relay()), so zero the ID in place.
       new Uint8Array(result.body).fill(0, 0, 2);
       const localTTL = cappedTTL(ttlSeconds, CONFIG.LOCAL_CACHE_MAX_TTL_SECONDS);
@@ -180,6 +182,7 @@ async function handleDNS(req, url, ctx) {
         storedAt
       );
       // putEdgeCache() never rejects. waitUntil() only keeps it alive after the response is sent.
+      // A broken optional execution-context hook must not turn a successful DNS answer into a 502.
       const write = putEdgeCache(
         edgeKey,
         result.body,
@@ -187,14 +190,24 @@ async function handleDNS(req, url, ctx) {
         storedAt,
         url.origin
       );
-      ctx?.waitUntil?.(write);
+      try {
+        ctx?.waitUntil?.(write);
+      } catch (_) {
+        // L2 persistence is best-effort even when the lifetime-extension hook throws synchronously.
+      }
     }
     return { ...result, storedAt };
   })();
   APP_STATE.inflight.set(localKey, job);
   try {
     const result = await job;
-    const responseBody = patchDNSResponseForAge(result.body, id, 0, payload);
+    // The first response must age TTLs from the same race-start timestamp as future cache hits.
+    const responseBody = patchDNSResponseForAge(
+      result.body,
+      id,
+      ageSecondsSince(result.storedAt),
+      payload
+    );
     return dnsResponse(responseBody, winnerHeaders(result, {
       'x-cache': 'MISS',
       'x-edge-cache': 'MISS',
@@ -354,7 +367,19 @@ async function readCappedBody(source, maxBytes, makeTooLarge, signal = null) {
 // Callers cap the input at CONFIG.MAX_GET_DNS_CHARS first, which bounds the decoded length at
 // MAX_DNS_MESSAGE_BYTES, so no separate size check is needed here.
 function decodeBase64Url(input) {
-  if (!/^[A-Za-z0-9_-]+$/.test(input)) {
+  if (typeof input !== 'string' || !BASE64URL_RE.test(input)) {
+    throw taggedError('Invalid base64url DNS query', { status: 400 });
+  }
+  // Unpadded Base64URL still has canonical pad-bit requirements: with two trailing
+  // characters the final sextet's low four bits must be zero; with three, its low two.
+  // Reject aliases rather than accepting several URL strings for the same DNS packet.
+  const remainder = input.length & 3;
+  const lastValue = BASE64URL_ALPHABET.indexOf(input[input.length - 1]);
+  if (
+    remainder === 1
+    || (remainder === 2 && (lastValue & 0x0f) !== 0)
+    || (remainder === 3 && (lastValue & 0x03) !== 0)
+  ) {
     throw taggedError('Invalid base64url DNS query', { status: 400 });
   }
   let normalized = input.replace(/-/g, '+').replace(/_/g, '/');
@@ -1322,14 +1347,17 @@ function maybeSweepState() {
 }
 async function allowDNSRequest(ip, env) {
   const key = rateLimitKey(ip);
-  if (env?.DNS_RATE_LIMITER?.limit) {
-    try {
-      const result = await env.DNS_RATE_LIMITER.limit({ key });
+  try {
+    // Keep both binding and method property access inside the guard: a malformed
+    // environment object can expose throwing getters before the call is reached.
+    const limiter = env?.DNS_RATE_LIMITER;
+    const limit = limiter?.limit;
+    if (typeof limit === 'function') {
+      const result = await limit.call(limiter, { key });
       if (typeof result?.success === 'boolean') return result.success;
-      throw new Error('Invalid DNS_RATE_LIMITER response');
-    } catch (_) {
-      // Missing/throwing/malformed binding: fall through to the local limiter.
     }
+  } catch (_) {
+    // Missing/throwing/malformed binding: fall through to the local limiter.
   }
   return localRateLimit(key);
 }
@@ -1535,6 +1563,7 @@ button:focus-visible,a:focus-visible{outline:2px solid #22d3ee;outline-offset:2p
 .glass{background:rgba(15,23,42,.7);-webkit-backdrop-filter:blur(15px);backdrop-filter:blur(15px);border:1px solid rgba(0,243,255,.08)}
 .stack>*+*{margin-top:1.5rem}
 .label{display:block;margin-bottom:1rem;font-size:11px;font-weight:900;letter-spacing:.1em;text-transform:uppercase;color:#06b6d4}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 .lang-switch{position:fixed;top:1.5rem;right:1.5rem;z-index:50}
 .lang-btn{display:flex;align-items:center;gap:1rem;padding:.75rem 1.5rem;border-radius:1rem;border-color:rgba(6,182,212,.2);font-size:.75rem;font-weight:700;transition:transform .2s}
 .lang-btn:hover{transform:scale(1.02)}
@@ -1647,6 +1676,8 @@ function getStoredLanguage() {
     return isLanguage(stored) ? stored : 'en';
 }
 function setLangMenu(open) {
+    // Hiding the menu drops focus from any option inside it, so keep keyboard focus on the toggle.
+    if (!open && $('langMenu').contains(document.activeElement)) $('langToggle').focus();
     $('langMenu').hidden = !open;
     $('langToggle').setAttribute('aria-expanded', String(open));
 }
@@ -1705,8 +1736,13 @@ async function copyURL() {
     }
     if (!ok) return;
     $('txtCopy').innerText = I18N[activeLang].copied;
+    // Screen readers announce the live region; it is emptied with the button so a repeat copy is announced again.
+    $('copyStatus').innerText = I18N[activeLang].copied;
     clearTimeout(copyTimer);
-    copyTimer = setTimeout(() => { $('txtCopy').innerText = I18N[activeLang].cpT; }, 2000);
+    copyTimer = setTimeout(() => {
+        $('txtCopy').innerText = I18N[activeLang].cpT;
+        $('copyStatus').innerText = '';
+    }, 2000);
 }
 // WAI-ARIA tabs pattern: Left/Right wrap around, Home and End jump to the ends, and selection follows focus.
 const tabButtons = [...document.querySelectorAll('.tab-btn')];
@@ -1811,6 +1847,7 @@ function buildUIHtml(origin) {
                 <input id="linkInp" value="${endpoint}" readonly class="endpoint-input">
             </div>
             <button type="button" id="copyBtn" class="copy-btn"><span id="txtCopy">${escapeHtml(en.cpT)}</span></button>
+            <p id="copyStatus" class="sr-only" role="status"></p>
         </section>
         <div class="tabs-wrap">
             <nav class="tabs" role="tablist">

@@ -34,6 +34,7 @@ function answerFor(q, ip='1.2.3.4', ttl=60, rcode=0) {
   return Uint8Array.from([...b, ...answers, ...q.slice(questionEnd)]);
 }
 let upstreamCalls = 0;
+let upstreamTTL = 60;
 let mode = 'ok';
 const cacheStore = new Map();
 globalThis.caches = { default: {
@@ -78,7 +79,7 @@ globalThis.fetch = async (_url, opts={}) => {
       {status:200, headers:{'content-type':'application/dns-message'}}
     );
   }
-  const response = answerFor(body, '1.2.3.4', 60, mode === 'servfail' ? 2 : 0);
+  const response = answerFor(body, '1.2.3.4', upstreamTTL, mode === 'servfail' ? 2 : 0);
   return new Response(response, {status:200, headers:{'content-type':'application/dns-message'}});
 };
 const rateOK = { DNS_RATE_LIMITER: { limit: async()=>({success:true}) } };
@@ -229,6 +230,21 @@ r=await worker.fetch(req('/dns-query',{method:'POST',headers:{'CF-Connecting-IP'
 assert.equal(r.status,200); assert.equal(r.headers.get('x-cache'),'MISS');
 await Promise.all(cacheFailCtx.jobs);
 globalThis.caches=realCacheGlobal;
+// L2 persistence is optional: a malformed execution-context waitUntil hook must not
+// convert a valid upstream DNS response into a 502 after resolution has succeeded.
+for (const [label, brokenCtx] of [
+  ['throwing method', { waitUntil() { throw new Error('waitUntil failed'); } }],
+  ['throwing getter', Object.defineProperty({}, 'waitUntil', {
+    get() { throw new Error('waitUntil getter failed'); }
+  })]
+]) {
+  dns.clearLocalCache();
+  const waitUntilQuery=query(label === 'throwing method' ? 0x7787 : 0x7788, `${label.replaceAll(' ', '-')}.example`);
+  r=await worker.fetch(req('/dns-query',{method:'POST',headers:{'CF-Connecting-IP':`waituntil-${label}`,'content-type':'application/dns-message'},body:waitUntilQuery}),rateOK,brokenCtx);
+  assert.equal(r.status,200,`${label} must not fail an otherwise successful DNS request`);
+  const waitUntilResponse=new Uint8Array(await r.arrayBuffer());
+  assert.equal((waitUntilResponse[0]<<8)|waitUntilResponse[1],(waitUntilQuery[0]<<8)|waitUntilQuery[1]);
+}
 const previousRateMax=dns.CONFIG.RATE_LIMIT_MAX_REQUESTS;
 dns.CONFIG.RATE_LIMIT_MAX_REQUESTS=1;
 dns.APP_STATE.throttle.clear();
@@ -241,6 +257,16 @@ const throwingLimiter={DNS_RATE_LIMITER:{limit:async()=>{throw new Error('bindin
 r=await worker.fetch(req('/dns-query',{method:'POST',headers:{'CF-Connecting-IP':'throw-limiter','content-type':'application/dns-message'},body:query(0x7785,'limiter-throw.example')}),throwingLimiter);
 assert.equal(r.status,200);
 r=await worker.fetch(req('/dns-query',{method:'POST',headers:{'CF-Connecting-IP':'throw-limiter','content-type':'application/dns-message'},body:query(0x7786,'limiter-throw.example')}),throwingLimiter);
+assert.equal(r.status,429);
+const throwingBindingGetter={get DNS_RATE_LIMITER(){throw new Error('binding getter exploded')}};
+r=await worker.fetch(req('/dns-query',{method:'POST',headers:{'CF-Connecting-IP':'getter-limiter','content-type':'application/dns-message'},body:query(0x7789,'limiter-getter.example')}),throwingBindingGetter);
+assert.equal(r.status,200);
+r=await worker.fetch(req('/dns-query',{method:'POST',headers:{'CF-Connecting-IP':'getter-limiter','content-type':'application/dns-message'},body:query(0x778a,'limiter-getter.example')}),throwingBindingGetter);
+assert.equal(r.status,429);
+const throwingLimitGetter={DNS_RATE_LIMITER:Object.defineProperty({},'limit',{get(){throw new Error('limit getter exploded')}})};
+r=await worker.fetch(req('/dns-query',{method:'POST',headers:{'CF-Connecting-IP':'limit-getter','content-type':'application/dns-message'},body:query(0x778b,'limiter-limit-getter.example')}),throwingLimitGetter);
+assert.equal(r.status,200);
+r=await worker.fetch(req('/dns-query',{method:'POST',headers:{'CF-Connecting-IP':'limit-getter','content-type':'application/dns-message'},body:query(0x778c,'limiter-limit-getter.example')}),throwingLimitGetter);
 assert.equal(r.status,429);
 dns.CONFIG.RATE_LIMIT_MAX_REQUESTS=previousRateMax;
 dns.APP_STATE.throttle.clear();
@@ -361,6 +387,7 @@ const menuLabels = [...uiHtml.matchAll(/data-lang="([a-z]+)"[^>]*>([^<]*)<\/butt
 assert.deepEqual(menuLabels, Object.keys(table).map((lang) => [lang, escapeText(table[lang].curL)]), 'language menu labels must come from the table');
 assert.ok(uiHtml.includes(`<title>${escapeText(en.pageTitle)}</title>`), 'the document title must render the English pageTitle');
 assert.match(uiScript, /document\.title = l\.pageTitle;/, 'changing language must also change the document title');
+assert.match(uiScript, /if \(!open && \$\('langMenu'\)\.contains\(document\.activeElement\)\) \$\('langToggle'\)\.focus\(\);/, 'closing the language menu must keep focus on its toggle');
 assert.match(uiScript, /changeLang\(getStoredLanguage\(\), false\);/, 'loading the page must not store a language choice');
 assert.match(uiScript, /if \(persist\) \{ try \{ localStorage\.setItem/, 'only an explicit choice may be stored');
 for (const key of ['cL', 'fL', 'mL', 'whyT']) {
@@ -417,6 +444,18 @@ dns.CONFIG.RATE_LIMIT_MAX_REQUESTS=prevMax; dns.APP_STATE.throttle.clear(); dns.
 // A base64url value of an impossible length is a client error, not a crash.
 r = await worker.fetch(req('/dns-query?dns=A',{method:'GET',headers:{'CF-Connecting-IP':'b64-length'}}), rateOK);
 assert.equal(r.status,400); assert.equal(await r.text(),'Invalid base64url DNS query');
+// Non-zero unused pad bits create a second string for the same wire packet; reject the alias.
+{
+  const canonical = Buffer.from(query(0x7799,'example.com')).toString('base64url');
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  const last = alphabet.indexOf(canonical.at(-1));
+  assert.equal(last & 3, 0, 'the chosen query ends in two unused pad bits');
+  const alias = canonical.slice(0, -1) + alphabet[last | 1];
+  assert.deepEqual(Buffer.from(alias, 'base64url'), Buffer.from(canonical, 'base64url'));
+  upstreamCalls=0;
+  r=await worker.fetch(req('/dns-query?dns='+alias,{method:'GET',headers:{'CF-Connecting-IP':'b64-pad-bits'}}),rateOK);
+  assert.equal(r.status,400); assert.equal(await r.text(),'Invalid base64url DNS query'); assert.equal(upstreamCalls,0);
+}
 // A GET without the dns parameter is a client error, not a crash or an upstream call.
 upstreamCalls=0;
 r = await worker.fetch(req('/dns-query',{method:'GET',headers:{'CF-Connecting-IP':'b64-missing'}}), rateOK);
@@ -559,24 +598,62 @@ dns.clearLocalCache(); cacheStore.clear();
   dns.clearLocalCache(); cacheStore.clear();
 }
 
-// A cached lifetime starts when the upstream race starts, so a slow winning answer cannot keep an entry
-// past the TTL the upstream issued. The upstream here takes 300 ms, far more than the timing margin.
+// Both the first MISS response and subsequent cache hits age DNS TTLs from the upstream-race start.
+// Simulate a 1.5-second resolution so the first response must lose one whole TTL second.
 {
-  dns.clearLocalCache(); cacheStore.clear(); upstreamCalls=0; mode='ok';
+  dns.clearLocalCache(); cacheStore.clear(); upstreamCalls=0; upstreamTTL=60; mode='ok';
   const ttlQ=query(0x779c,'ttl-from-race-start.example');
   const delayedUpstream=globalThis.fetch;
-  globalThis.fetch=async(url,opts)=>{ await new Promise(resolve=>setTimeout(resolve,300)); return delayedUpstream(url,opts); };
-  const sentAt=Date.now();
+  const realDateNow=Date.now;
+  let fakeNow=realDateNow();
+  let advanced=false;
+  Date.now=()=>fakeNow;
+  globalThis.fetch=async(url,opts)=>{
+    if (!advanced) { fakeNow+=1500; advanced=true; }
+    await new Promise(resolve=>setTimeout(resolve,300));
+    return delayedUpstream(url,opts);
+  };
+  const sentAt=fakeNow;
   try {
     r=await worker.fetch(req('/dns-query',{method:'POST',headers:{'CF-Connecting-IP':'ttl-origin','content-type':'application/dns-message'},body:ttlQ}),rateOK);
   } finally {
     globalThis.fetch=delayedUpstream;
+    Date.now=realDateNow;
   }
   assert.equal(r.status,200);
+  out=new Uint8Array(await r.arrayBuffer());
+  const answerStart=dns.skipDNSName(out,12)+4;
+  const firstAnswerTTL=new DataView(out.buffer,out.byteOffset,out.byteLength).getUint32(answerStart+6);
+  assert.equal(firstAnswerTTL,59,'the initial MISS response must decrement TTL by elapsed race time');
   const ttlEntry=dns.APP_STATE.cache.get(localKey(ttlQ));
   assert.ok(ttlEntry,'the answer must be cached in L1');
   const overrunMs=ttlEntry.expiresAt-sentAt-60_000;
   assert.ok(overrunMs<=150,`cached lifetime overran the 60 s TTL by ${overrunMs} ms`);
+
+  // If a short TTL expires before a slow upstream answer arrives, do not persist an already-dead entry.
+  dns.clearLocalCache(); cacheStore.clear(); upstreamCalls=0; upstreamTTL=1;
+  const expiredQ=query(0x779d,'expired-during-race.example');
+  fakeNow=realDateNow(); advanced=false;
+  Date.now=()=>fakeNow;
+  globalThis.fetch=async(url,opts)=>{
+    if (!advanced) { fakeNow+=1500; advanced=true; }
+    await new Promise(resolve=>setTimeout(resolve,300));
+    return delayedUpstream(url,opts);
+  };
+  try {
+    r=await worker.fetch(req('/dns-query',{method:'POST',headers:{'CF-Connecting-IP':'ttl-expired','content-type':'application/dns-message'},body:expiredQ}),rateOK);
+  } finally {
+    globalThis.fetch=delayedUpstream;
+    Date.now=realDateNow;
+    upstreamTTL=60;
+  }
+  assert.equal(r.status,200);
+  out=new Uint8Array(await r.arrayBuffer());
+  const expiredAnswerStart=dns.skipDNSName(out,12)+4;
+  const expiredAnswerTTL=new DataView(out.buffer,out.byteOffset,out.byteLength).getUint32(expiredAnswerStart+6);
+  assert.equal(expiredAnswerTTL,0,'an answer whose TTL elapsed during resolution must be returned with TTL zero');
+  assert.equal(dns.APP_STATE.cache.has(localKey(expiredQ)),false,'an already-expired answer must not enter L1');
+  assert.equal(cacheStore.size,0,'an already-expired answer must not be written to L2');
   dns.clearLocalCache(); cacheStore.clear();
 }
 
@@ -614,6 +691,8 @@ dns.clearLocalCache(); cacheStore.clear();
   }
   assert.equal(classLists.filter((tokens) => tokens.includes('panel')).length, 3, 'exactly three tab panels');
   assert.match(html, /id="langMenu"[^>]*\shidden>/, 'language menu starts hidden');
+  // The copy confirmation is announced through a status live region, not only by changing the button text.
+  assert.match(html, /id="copyStatus"[^>]*role="status"/, 'copy confirmation needs a status live region');
   assert.match(html, /id="firefox"[^>]*\shidden>/, 'only the Chromium panel starts visible');
   // Roving tabindex: only the selected tab is in the Tab sequence, and arrow keys reach the others.
   assert.match(html, /id="btnC"[^>]*class="tab-btn is-active"[^>]*role="tab"/, 'the Chromium tab starts selected');

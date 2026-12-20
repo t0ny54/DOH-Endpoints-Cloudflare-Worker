@@ -34,22 +34,22 @@ const server = http.createServer(async (req, res) => {
     res.end(`handler error: ${err?.message || err}`);
   }
 });
-server.listen(0, '127.0.0.1');
-await once(server, 'listening');
-const base = `http://127.0.0.1:${server.address().port}`;
-// The storage key is read from the served script, so this test cannot drift from the page's own copy.
-const LANG_KEY = (await (await fetch(`${base}/`)).text()).match(/const LANG_KEY = '([^']+)';/)?.[1];
-assert.ok(LANG_KEY, 'the served script must declare LANG_KEY');
-
 const problems = [];
 let browser = null;
 try {
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  // The storage key is read from the served script, so this test cannot drift from the page's own copy.
+  const preflight = await fetch(`${base}/`, { signal: AbortSignal.timeout(5_000) });
+  assert.equal(preflight.status, 200, 'the dashboard preflight must return HTTP 200');
+  const LANG_KEY = (await preflight.text()).match(/const LANG_KEY = '([^']+)';/)?.[1];
+  assert.ok(LANG_KEY, 'the served script must declare LANG_KEY');
+
   try {
     browser = await chromium.launch();
   } catch (err) {
-    console.error(`Chromium could not start: ${err.message}\nInstall it with: npx playwright install chromium`);
-    server.close();
-    process.exit(1);
+    throw new Error(`Chromium could not start. Install it with: npx playwright install chromium`, { cause: err });
   }
   const page = await browser.newPage();
   page.on('pageerror', (err) => problems.push(`pageerror: ${err.message}`));
@@ -67,6 +67,21 @@ try {
   }
   assert.equal(await page.innerText('#mainTitle'), 'Secure DNS over HTTPS');
   assert.equal(await page.title(), 'Secure DNS over HTTPS (DoH) Pro');
+
+  // Keyboard: choosing a language or pressing Escape must leave focus on the language toggle, not on <body>.
+  await page.focus('#langToggle');
+  await page.keyboard.press('Enter');
+  await page.focus('.lang-option[data-lang="en"]');
+  await page.keyboard.press('Enter');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'langToggle', 'choosing a language keeps focus on the toggle');
+  await page.keyboard.press('Enter');
+  await page.focus('.lang-option[data-lang="zh"]');
+  await page.keyboard.press('Escape');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'langToggle', 'Escape keeps focus on the toggle');
+  assert.equal(await page.getAttribute('#langMenu', 'hidden'), '', 'Escape closes the language menu');
+  await page.keyboard.press('Enter');
+  await page.focus('.lang-option[data-lang="en"]');
+  await page.keyboard.press('Enter');
 
   // Tabs: only the selected panel is visible.
   await page.click('#btnF');
@@ -100,6 +115,8 @@ try {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   assert.equal(await page.innerText('#txtCopy'), 'LINK CAPTURED!');
+  // The same confirmation must reach the live region that screen readers announce.
+  assert.equal(await page.textContent('#copyStatus'), 'LINK CAPTURED!', 'copy confirmation must reach the live region');
 
   // A stored language is applied on load.
   await page.evaluate(([k, v]) => localStorage.setItem(k, v), [LANG_KEY, 'zh']);
@@ -112,6 +129,7 @@ try {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   assert.equal(await page.innerText('#txtCopy'), '已复制!');
+  assert.equal(await page.textContent('#copyStatus'), '已复制!', 'copy confirmation must reach the live region in Chinese');
 
   // A stored value that names an inherited property must fall back to English, not render "undefined".
   for (const stored of ['constructor', 'toString', '__proto__']) {
@@ -121,9 +139,18 @@ try {
     assert.equal(await page.getAttribute('html', 'lang'), 'en', stored);
     assert.equal(await page.innerText('#currentLang'), 'ENGLISH', stored);
   }
+  assert.deepEqual(problems, [], `page errors or CSP violations:\n${problems.join('\n')}`);
 } finally {
-  await browser?.close();
-  server.close();
+  try {
+    await browser?.close();
+  } finally {
+    if (server.listening) {
+      await new Promise((resolve) => {
+        server.close(() => resolve());
+        // Close keep-alive and any remaining in-flight HTTP sockets during failure cleanup.
+        server.closeAllConnections?.();
+      });
+    }
+  }
 }
-assert.deepEqual(problems, [], `page errors or CSP violations:\n${problems.join('\n')}`);
 console.log('DASHBOARD BROWSER TEST: PASS');

@@ -1,29 +1,28 @@
 # Changelog
 
-## 0.4.87
+## Unreleased: full review of 0.4.97 (no functional change)
 
-### Fixed
+No version bump. `VERSION`, `package.json`, `package-lock.json` and the README version line stay at 0.4.97, because this entry changes no runtime code.
 
-- **Dashboard tabs follow the WAI-ARIA tabs keyboard pattern.** The tab buttons declared `role="tab"`, but all three stayed in the Tab sequence and the arrow, Home and End keys did nothing. Only the selected tab is now in the Tab sequence (roving `tabindex`). Left and Right move between tabs and wrap around, Home and End jump to the ends, and selection follows focus.
-- **The language control no longer announces a menu.** The toggle declared `aria-haspopup="true"`, which promises menu keyboard behaviour that the disclosure never implemented. It now uses `aria-controls` with `aria-expanded`.
-- Release metadata bumped to 0.4.87 in `Worker.js`, `package.json`, both version fields in `package-lock.json`, and the README.
+### Changed
+- **CHANGELOG.md** now holds only this entry. The stale `Worker.js` line count (1,884) is corrected to the actual 1,891 lines.
 
-### Tests
-
-- `dashboard-browser.mjs` now drives the keyboard tab behaviour in Chromium and checks the disclosure semantics. It fails on 0.4.86 and passes on 0.4.87.
-- `integration.mjs` asserts the roving `tabindex`, the absence of `aria-haspopup`, and the `aria-controls` link on the language toggle.
-
-### Reviewed, no change
-
-- Every project file was read in full. README claims about limits, cache rules, RFC handling, resolver scoring and rate limiting were checked against the code and agree with it.
-- No dead code. Every top-level declaration and `CONFIG` key is referenced, and every `__internals` export is used by a test.
-- No functional defect found in DNS parsing, compression-pointer handling, TTL and negative caching, the upstream race, degraded-answer selection, rate limiting, L2-to-L1 promotion, or the dashboard script. 200,000 random packets passed through the DNS parsers without an exception.
-- Optimization candidates considered and rejected: moving the question parse after the L2 lookup (it currently avoids a wasted Cache API call for malformed queries), and sharing one buffer between the cache and client responses (that would corrupt cached entries).
+### Review
+- **Read in full:** `Worker.js` (1,891 lines), `test.mjs` (1,443), `integration.mjs` (705), `dashboard-browser.mjs` (156), `wrangler-smoke.mjs` (168), `test-helpers.mjs` (30), `README.md` (190), `CHANGELOG.md`, `package.json`, `wrangler.toml`, `.gitignore` and `LICENSE`.
+- **`package-lock.json` (1,548 lines):** checked by script, not read line by line. It has 92 entries including the root, each with a registry URL and an integrity hash. Its top-level and root version fields match `package.json` (0.4.97), and its `wrangler` pin matches the dev dependency (4.143.0).
+- **Dead and redundant code:** every top-level function and constant in `Worker.js`, every `CONFIG` key, every CSS class and every ID the script looks up was checked for a reference, and so were the imports and helpers in the test files. Nothing is unused. The `__internals` exports are all used by the suites.
+- **Bugs and conflicts:** no defect was confirmed. The README's limits, header rules, cache rules, RFC references and dashboard behaviour match the code and the tests. The version strings agree across `Worker.js`, `package.json`, the lockfile and the README.
+- **Robustness:** 30,000 mixed requests (valid queries with random mutations, truncations and random upstream replies) went through `fetch()`. No exception escaped, and every status was 200, 400 or 502.
+- **Optimization:** measured in Node with a mocked upstream. Normalizing a query and building its cache key takes about 235 ns. An L1 hit takes about 42 µs end to end, including Request and Response construction. A cold miss takes about 209 µs excluding network time. That cost is platform overhead, not avoidable logic, so no change was made.
 
 ### Verified
-
-- `node --test test.mjs`: 87 of 87 passed.
+- `node --check` passed for all six JavaScript modules.
+- `node --test test.mjs`: 88 of 88 passed.
 - `node integration.mjs`: passed.
-- `dashboard-browser.mjs` in Chromium (Playwright 1.63.0): passed.
-- `node --check` passed for every JavaScript file.
-- Not run in this environment: `npm run test:wrangler`, because Wrangler is not installed and network access is unavailable.
+- `dashboard-browser.mjs` in Chromium 1243 with Playwright, with the Content-Security-Policy enforced: passed.
+- Not run: `wrangler-smoke.mjs`. Wrangler is not installed in this environment and the npm registry was unreachable, so `npm ci` could not run.
+
+### Open items for maintainers (not changed)
+- **Caching of OPT-bearing answers.** Stripping the OPT record before caching, and rebuilding it per client, would let EDNS queries such as padded ones benefit from L1 and L2. This changes cache behaviour and the tests that lock it in, so it needs a design decision.
+- **LICENSE.** It reads `Copyright (c) 2026` with no copyright holder. The README credits an MIT-licensed upstream project, whose notice should be kept if this code is derived from it. The owner should confirm the holder name.
+- **Failed copy gives no feedback.** When the clipboard is unavailable, the button stays unchanged. This is deliberate (see the comment in `copyURL`).
