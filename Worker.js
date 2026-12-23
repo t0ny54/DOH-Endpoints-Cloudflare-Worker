@@ -1595,6 +1595,7 @@ button:focus-visible,a:focus-visible{outline:2px solid #22d3ee;outline-offset:2p
 .tab-btn.is-active{background:#0ea5e9;color:#fff;border-color:#38bdf8;box-shadow:0 0 15px rgba(14,165,233,.3)}
 .panels{min-height:300px}
 .panel{padding:2.5rem;border-radius:3rem}
+.panel:focus-visible{outline:2px solid #38bdf8;outline-offset:4px}
 @media (min-width:768px){.panel{padding:3.5rem}}
 .panel:not([hidden]){animation:fadeInUp .3s ease-out}
 .panel-title{margin-bottom:2rem;font-size:1.5rem;font-weight:900}
@@ -1630,7 +1631,7 @@ function serializeForScript(value) {
 const DASHBOARD_I18N = {
     en: {
         pageTitle: 'Secure DNS over HTTPS (DoH) Pro', main: 'Secure DNS over HTTPS', sub: 'Edge Resolve Network • Parallel DoH Resolution',
-        urlL: 'Endpoint URL', cpT: 'COPY ENDPOINT', copied: 'LINK CAPTURED!', tabC: 'Chrome / Brave / Edge', tabF: 'Firefox', tabM: 'Android / iOS',
+        urlL: 'Endpoint URL', cpT: 'COPY ENDPOINT', copied: 'LINK CAPTURED!', tabsLabel: 'Browser setup options', tabC: 'Chrome / Brave / Edge', tabF: 'Firefox', tabM: 'Android / iOS',
         cH: 'Setup for Chromium Browsers', cL: '<p>1. Open Browser <b>Settings</b> and type "DNS" in the search box.</p><p>2. Select <b>Security</b> &gt; Scroll to <b>Use Secure DNS</b>.</p><p>3. Choose <b>"With Custom"</b> provider.</p><p>4. Paste your DoH endpoint URL from the copy-box above.</p><p>5. Test by visiting a DNS-restricted website.</p>',
         fH: 'Setup for Firefox', fL: '<p>1. Open Firefox <code>Settings</code> and scroll down to <b>Network Settings</b>.</p><p>2. Click <b>Settings...</b> and check <b>"Enable DNS over HTTPS"</b> at the bottom.</p><p>3. Set provider to <b>Custom</b> and paste your unique URL.</p><p>4. Select <b>"Max Protection"</b> for stronger browser-level DNS privacy.</p>',
         mH: 'Android / iOS Logic', mD: 'This resolver is a DoH (HTTPS-based) service, which modern phones handle differently than system-wide settings.',
@@ -1641,7 +1642,7 @@ const DASHBOARD_I18N = {
     },
     fa: {
         pageTitle: 'سرویس امن DNS بر روی HTTPS (DoH) Pro', main: 'سرویس امن DNS بر روی HTTPS', sub: 'پاسخگویی همزمان با سه سرور DNS و انتخاب اولین پاسخ معتبر',
-        urlL: 'آدرس مستقیم سرور شما (DoH)', cpT: 'کپی آدرس هوشمند', copied: 'لینک کپی شد!', tabC: 'خانواده کروم', tabF: 'فایرفاکس', tabM: 'اندروید / آیفون',
+        urlL: 'آدرس مستقیم سرور شما (DoH)', cpT: 'کپی آدرس هوشمند', copied: 'لینک کپی شد!', tabsLabel: 'گزینه‌های راه‌اندازی مرورگر', tabC: 'خانواده کروم', tabF: 'فایرفاکس', tabM: 'اندروید / آیفون',
         cH: 'تنظیمات در کروم، اج و بریو', cL: '<p>۱. در تنظیمات مرورگر کلمه DNS را جستجو کنید.</p><p>۲. وارد بخش Security شوید.</p><p>۳. گزینه «Use Secure DNS» را انتخاب کنید.</p><p>۴. آدرس سرور را در فیلد Custom وارد کنید.</p><p>۵. با جستجوی یک سایت محدود، نتیجه را تست کنید.</p>',
         fH: 'تنظیمات در مرورگر فایرفاکس', fL: '<p>۱. در فایرفاکس وارد Settings شوید و DNS over HTTPS را جستجو کنید.</p><p>۲. گزینه Custom را انتخاب کنید.</p><p>۳. URL سرویس DoH را وارد کنید.</p><p>۴. برای حداکثر محافظت، گزینه Max Protection را فعال کنید.</p>',
         mH: 'استراتژی راه‌اندازی در موبایل', mD: 'اندروید برای Private DNS معمولاً hostname از نوع DoT می‌خواهد؛ برای این سرویس DoH، بهترین روش در مرورگر است:',
@@ -1652,7 +1653,7 @@ const DASHBOARD_I18N = {
     },
     zh: {
         pageTitle: 'Secure DoH 安全加密中心', main: 'Secure DoH 安全加密中心', sub: '基于边缘节点的三路并行 DNS 解析',
-        urlL: 'DoH 配置终端', cpT: '复制配置地址', copied: '已复制!', tabC: 'Chromium 引擎', tabF: 'Firefox 火狐', tabM: '安卓与 iOS',
+        urlL: 'DoH 配置终端', cpT: '复制配置地址', copied: '已复制!', tabsLabel: '浏览器设置选项', tabC: 'Chromium 引擎', tabF: 'Firefox 火狐', tabM: '安卓与 iOS',
         cH: 'Chromium 浏览器设置', cL: '<p>1. 进入浏览器“设置”，搜索“安全 DNS”。</p><p>2. 进入“使用安全 DNS”选项。</p><p>3. 选择“自定义 (Custom)”。</p><p>4. 把当前 Worker 的 URL 粘贴进去。</p><p>5. 访问被拦截的网站做功能验证。</p>',
         fH: '火狐浏览器配置指南', fL: '<p>1. 在火狐“设置”中搜索 DNS over HTTPS。</p><p>2. 选择“自定义提供商”。</p><p>3. 输入 DoH 服务地址。</p><p>4. 选择“Max Protection”提升增强隐私。</p>',
         mH: '移动端解析说明', mD: '安卓的 Private DNS 通常需要 DoT 主机名；若要使用此 DoH 服务器，请参考以下方式：',
@@ -1694,6 +1695,7 @@ function changeLang(c, persist = true) {
     $('subTag').innerText = l.sub;
     $('labelUrl').innerText = l.urlL;
     $('txtCopy').innerText = l.cpT;
+    $('tabList').setAttribute('aria-label', l.tabsLabel);
     $('btnC').innerText = l.tabC;
     $('btnF').innerText = l.tabF;
     $('btnM').innerText = l.tabM;
@@ -1850,21 +1852,21 @@ function buildUIHtml(origin) {
             <p id="copyStatus" class="sr-only" role="status"></p>
         </section>
         <div class="tabs-wrap">
-            <nav class="tabs" role="tablist">
+            <nav id="tabList" class="tabs" role="tablist" aria-label="${escapeHtml(en.tabsLabel)}">
                 <button type="button" id="btnC" class="tab-btn is-active" role="tab" aria-selected="true" aria-controls="chrome" data-tab="chrome">${escapeHtml(en.tabC)}</button>
                 <button type="button" id="btnF" class="tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="firefox" data-tab="firefox">${escapeHtml(en.tabF)}</button>
                 <button type="button" id="btnM" class="tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="mobile" data-tab="mobile">${escapeHtml(en.tabM)}</button>
             </nav>
             <section class="panels">
-                <div id="chrome" class="glass panel" role="tabpanel" aria-labelledby="btnC">
+                <div id="chrome" class="glass panel" role="tabpanel" tabindex="0" aria-labelledby="btnC">
                     <h2 id="cH" class="panel-title t-cyan">${escapeHtml(en.cH)}</h2>
                     <div id="cL" class="body-text stack">${en.cL}</div>
                 </div>
-                <div id="firefox" class="glass panel" role="tabpanel" aria-labelledby="btnF" hidden>
+                <div id="firefox" class="glass panel" role="tabpanel" tabindex="0" aria-labelledby="btnF" hidden>
                     <h2 id="fH" class="panel-title t-emerald">${escapeHtml(en.fH)}</h2>
                     <div id="fL" class="body-text stack">${en.fL}</div>
                 </div>
-                <div id="mobile" class="glass panel" role="tabpanel" aria-labelledby="btnM" hidden>
+                <div id="mobile" class="glass panel" role="tabpanel" tabindex="0" aria-labelledby="btnM" hidden>
                     <h2 id="mH" class="panel-title t-teal">${escapeHtml(en.mH)}</h2>
                     <p id="mD" class="panel-desc">${escapeHtml(en.mD)}</p>
                     <div id="mL" class="body-text stack">${en.mL}</div>

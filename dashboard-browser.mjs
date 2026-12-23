@@ -64,6 +64,12 @@ try {
     if (!(await page.isVisible('#langMenu'))) await page.click('#langToggle');
     await page.click(`.lang-option[data-lang="${lang}"]`);
     assert.equal(await page.getAttribute('html', 'lang'), lang);
+    const expectedTabListLabel = {
+      fa: 'گزینه‌های راه‌اندازی مرورگر',
+      zh: '浏览器设置选项',
+      en: 'Browser setup options'
+    }[lang];
+    assert.equal(await page.getAttribute('#tabList', 'aria-label'), expectedTabListLabel, `${lang} tab list must have a localized accessible name`);
   }
   assert.equal(await page.innerText('#mainTitle'), 'Secure DNS over HTTPS');
   assert.equal(await page.title(), 'Secure DNS over HTTPS (DoH) Pro');
@@ -105,6 +111,11 @@ try {
   await page.keyboard.press('Home');
   assert.equal(await page.getAttribute('#btnC', 'aria-selected'), 'true');
   assert.equal(await page.getAttribute('#chrome', 'hidden'), null);
+  // With no focusable descendants, Tab from the selected tab must move to its tab panel.
+  await page.keyboard.press('Tab');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'chrome', 'Tab from the active tab moves focus into the text-only panel');
+  assert.equal(await page.evaluate(() => getComputedStyle(document.activeElement).outlineStyle), 'solid', 'the focused panel has a visible keyboard focus indicator');
+  await page.focus('#btnC');
   // The language toggle is a disclosure button, so it does not announce a menu.
   assert.equal(await page.getAttribute('#langToggle', 'aria-haspopup'), null);
 

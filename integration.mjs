@@ -379,7 +379,7 @@ for (const [lang, copy] of Object.entries(table)) {
   }
 }
 const escapeText = (v) => v.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
-for (const key of ['pageTitle', 'main', 'sub', 'urlL', 'cpT', 'tabC', 'tabF', 'tabM', 'cH', 'fH', 'mH', 'mD', 'whyH', 'curL']) {
+for (const key of ['pageTitle', 'main', 'sub', 'urlL', 'cpT', 'tabsLabel', 'tabC', 'tabF', 'tabM', 'cH', 'fH', 'mH', 'mD', 'whyH', 'curL']) {
   assert.ok(uiHtml.includes(escapeText(en[key])), `static markup must render the English ${key}`);
 }
 // The language menu is generated from the same table, so its labels match the button text for each language.
@@ -690,6 +690,10 @@ dns.clearLocalCache(); cacheStore.clear();
     assert.ok(classLists.some((tokens) => tokens.includes(cls)), `missing class .${cls}`);
   }
   assert.equal(classLists.filter((tokens) => tokens.includes('panel')).length, 3, 'exactly three tab panels');
+  assert.match(html, /id="tabList"[^>]*role="tablist"[^>]*aria-label="[^"]+"/, 'the tab list must have an accessible name');
+  const tabPanels = [...html.matchAll(/<div\b(?=[^>]*\brole="tabpanel")([^>]*)>/g)];
+  assert.equal(tabPanels.length, 3, 'exactly three tab panels must be present');
+  for (const [, attributes] of tabPanels) assert.match(attributes, /\btabindex="0"/, 'each text-only tab panel must be keyboard-focusable');
   assert.match(html, /id="langMenu"[^>]*\shidden>/, 'language menu starts hidden');
   // The copy confirmation is announced through a status live region, not only by changing the button text.
   assert.match(html, /id="copyStatus"[^>]*role="status"/, 'copy confirmation needs a status live region');
@@ -698,6 +702,7 @@ dns.clearLocalCache(); cacheStore.clear();
   assert.match(html, /id="btnC"[^>]*class="tab-btn is-active"[^>]*role="tab"/, 'the Chromium tab starts selected');
   assert.match(html, /id="btnF"[^>]*tabindex="-1"/, 'a non-selected tab starts outside the Tab sequence');
   assert.match(html, /id="btnM"[^>]*tabindex="-1"/, 'a non-selected tab starts outside the Tab sequence');
+  assert.match(inlineStyle, /\.panel:focus-visible\{outline:2px solid #38bdf8;outline-offset:4px\}/, 'focused tab panels need a visible keyboard focus indicator');
   // The language control is a disclosure button, not a menu, so it must not announce aria-haspopup.
   assert.doesNotMatch(html, /aria-haspopup/, 'aria-haspopup would promise menu keyboard behaviour that is not implemented');
   assert.match(html, /id="langToggle"[^>]*aria-controls="langMenu"/, 'the language toggle must name the list it controls');
