@@ -1,8 +1,11 @@
-const VERSION = '0.4.97';
+const VERSION = '0.5.0';
 const MAX_DNS_MESSAGE_BYTES = 4096;
 const DNS_HEADER_BYTES = 12;
 const DNS_TOO_SHORT = 'DNS message too short';
 const CLIENT_ERRORS = new WeakSet();
+const MALFORMED_ADDITIONAL_RECORD = 'Malformed additional record in DNS query';
+// Shared by the query parser and the response validator, which both reject the reserved Z bit.
+const RESERVED_BIT_ERROR = 'Reserved DNS flag bit is set';
 // Allowed methods per endpoint. The Allow header is derived from these lists, so it cannot drift.
 const DNS_METHODS = ['GET', 'POST'];
 const READ_METHODS = ['GET', 'HEAD'];
@@ -290,13 +293,13 @@ async function readDNSPayload(req, url) {
   if (contentLength !== null) {
     const n = Number(contentLength);
     if (Number.isFinite(n) && n > CONFIG.MAX_DNS_MESSAGE_BYTES) {
-      throw taggedError('DNS message too large', { status: 413 });
+      throw dnsMessageTooLarge();
     }
   }
   return readCappedBody(
     req,
     CONFIG.MAX_DNS_MESSAGE_BYTES,
-    () => taggedError('DNS message too large', { status: 413 })
+    dnsMessageTooLarge
   );
 }
 // Throws the signal's abort reason as an Error. Abort reasons are often bare strings such as
@@ -368,7 +371,7 @@ async function readCappedBody(source, maxBytes, makeTooLarge, signal = null) {
 // MAX_DNS_MESSAGE_BYTES, so no separate size check is needed here.
 function decodeBase64Url(input) {
   if (typeof input !== 'string' || !BASE64URL_RE.test(input)) {
-    throw taggedError('Invalid base64url DNS query', { status: 400 });
+    throw invalidBase64urlQuery();
   }
   // Unpadded Base64URL still has canonical pad-bit requirements: with two trailing
   // characters the final sextet's low four bits must be zero; with three, its low two.
@@ -380,7 +383,7 @@ function decodeBase64Url(input) {
     || (remainder === 2 && (lastValue & 0x0f) !== 0)
     || (remainder === 3 && (lastValue & 0x03) !== 0)
   ) {
-    throw taggedError('Invalid base64url DNS query', { status: 400 });
+    throw invalidBase64urlQuery();
   }
   let normalized = input.replace(/-/g, '+').replace(/_/g, '/');
   normalized += '='.repeat((4 - (normalized.length % 4)) % 4);
@@ -389,7 +392,7 @@ function decodeBase64Url(input) {
     // atob() rejects malformed padding and characters; its result is a binary string whose char codes are the byte values.
     binary = atob(normalized);
   } catch (_) {
-    throw taggedError('Invalid base64url DNS query', { status: 400 });
+    throw invalidBase64urlQuery();
   }
   // An indexed copy is about 11x faster than Uint8Array.from(string, callback) for a 4 KiB message.
   const bytes = new Uint8Array(binary.length);
@@ -413,7 +416,7 @@ function parseDNSQuestion(bytes) {
   }
   // RFC 1035 reserves the Z bit; it must be zero in every DNS query.
   if ((flags & 0x0040) !== 0) {
-    return { ok: false, error: 'Reserved DNS flag bit is set' };
+    return { ok: false, error: RESERVED_BIT_ERROR };
   }
   if (qdcount !== 1 || ancount !== 0 || nscount !== 0) {
     return { ok: false, error: 'Invalid DNS query section counts' };
@@ -427,11 +430,11 @@ function parseDNSQuestion(bytes) {
   let sawOPT = false;
   for (let i = 0; i < arcount; i++) {
     const rr = readResourceRecord(bytes, offset, nameContext);
-    if (!rr) return { ok: false, error: 'Malformed additional record in DNS query' };
+    if (!rr) return { ok: false, error: MALFORMED_ADDITIONAL_RECORD };
     // RFC 6891: an OPT pseudo-RR has the literal root owner and must be unique.
     if (rr.type === 41) {
       if (sawOPT || !rr.ownerIsRoot) {
-        return { ok: false, error: 'Malformed additional record in DNS query' };
+        return { ok: false, error: MALFORMED_ADDITIONAL_RECORD };
       }
       sawOPT = true;
     }
@@ -566,12 +569,12 @@ async function relay(node, packet, expectedID, signal) {
       && declaredLength > CONFIG.MAX_UPSTREAM_DNS_MESSAGE_BYTES
     ) {
       discardBody(res);
-      throw taggedError('Upstream DNS response too large', { kind: 'response-too-large' });
+      throw upstreamResponseTooLarge();
     }
     const bodyBytes = await readCappedBody(
       res,
       CONFIG.MAX_UPSTREAM_DNS_MESSAGE_BYTES,
-      () => taggedError('Upstream DNS response too large', { kind: 'response-too-large' }),
+      upstreamResponseTooLarge,
       combinedSignal
     );
     const body = bodyBytes.buffer;
@@ -646,7 +649,7 @@ function validateDNSResponse(responseBuffer, expectedID, queryBytes) {
   }
   // Do not relay/cache responses that set the reserved DNS header Z bit.
   if ((flags & 0x0040) !== 0) {
-    return { ok: false, error: 'Reserved DNS flag bit is set', rcode, cacheTTL: 0 };
+    return { ok: false, error: RESERVED_BIT_ERROR, rcode, cacheTTL: 0 };
   }
   if (strict && (flags & 0x7800) !== 0) {
     return { ok: false, error: 'Unexpected DNS opcode in upstream response', rcode, cacheTTL: 0 };
@@ -1046,7 +1049,8 @@ function validateRData(bytes, type, rrClass, rdataOffset, rdEnd, context) {
     let pos = skipUncompressedDNSName(bytes, rdataOffset + 2, rdEnd, context);
     if (pos < 0 || pos > rdEnd) return false;
     let lastKey = -1;
-    const svcParamKeys = new Set();
+    // AliasMode ignores SvcParams, so it does not need ServiceMode's key set.
+    const svcParamKeys = svcPriority === 0 ? null : new Set();
     let mandatoryValueOffset = -1;
     let mandatoryValueLength = 0;
     let hasNoDefaultAlpn = false;
@@ -1060,12 +1064,12 @@ function validateRData(bytes, type, rrClass, rdataOffset, rdEnd, context) {
       const valueEnd = valueOffset + valueLength;
       if (key === 0xffff || key <= lastKey || valueEnd > rdEnd) return false;
       lastKey = key;
-      svcParamKeys.add(key);
 
       // AliasMode recipients ignore SvcParams. In ServiceMode, validate the
       // registered wire formats defined by RFC 9460 while leaving unknown
       // extension keys opaque and forward-compatible.
       if (svcPriority !== 0) {
+        svcParamKeys.add(key);
         if (key === 0) {
           // mandatory is a non-empty list of strictly increasing 16-bit keys.
           if (valueLength === 0 || (valueLength & 1) !== 0) return false;
@@ -1490,6 +1494,16 @@ function jsonResponse(data, headers = {}) {
     status: 200,
     headers: { ...JSON_HEADERS, ...headers }
   });
+}
+// Factories for the errors raised at more than one call site, so each message is written once.
+function dnsMessageTooLarge() {
+  return taggedError('DNS message too large', { status: 413 });
+}
+function upstreamResponseTooLarge() {
+  return taggedError('Upstream DNS response too large', { kind: 'response-too-large' });
+}
+function invalidBase64urlQuery() {
+  return taggedError('Invalid base64url DNS query', { status: 400 });
 }
 function taggedError(message, props) {
   const error = Object.assign(new Error(message), props);

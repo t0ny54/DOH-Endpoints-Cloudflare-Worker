@@ -390,18 +390,18 @@ test('compressed names are rejected when their expansion exceeds 255 octets', ()
   const label = (s) => [s.length, ...Buffer.from(s, 'ascii')];
   // Labels start after a 12-byte header so every pointer targets a valid offset (>= 12).
   const threeLabels = [...label('a'.repeat(63)), ...label('b'.repeat(63)), ...label('c'.repeat(63)), 0];
-  const bStart = 12 + threeLabels.length;
+  const fitsStart = 12 + threeLabels.length;
   // Expands to 61 + 193 = 254 octets: within the limit.
   const fits = [...label('d'.repeat(60)), 0xc0, 12];
-  const cStart = bStart + fits.length;
+  const overflowsStart = fitsStart + fits.length;
   // Expands to 63 + 254 = 317 octets: must be rejected.
-  const overflows = [...label('e'.repeat(62)), 0xc0, bStart];
+  const overflows = [...label('e'.repeat(62)), 0xc0, fitsStart];
   const bytes = Uint8Array.from([...new Array(12).fill(0), ...threeLabels, ...fits, ...overflows]);
   const ctx = { nameOffsets: new Set() };
-  assert.equal(dns.skipDNSName(bytes, 12, ctx), bStart);
-  assert.equal(dns.skipDNSName(bytes, bStart, ctx), cStart);
-  assert.equal(dns.skipDNSName(bytes, cStart, ctx), -1);
-  assert.equal(dns.skipDNSName(bytes, cStart), -1, 'the length limit also applies without a context');
+  assert.equal(dns.skipDNSName(bytes, 12, ctx), fitsStart);
+  assert.equal(dns.skipDNSName(bytes, fitsStart, ctx), overflowsStart);
+  assert.equal(dns.skipDNSName(bytes, overflowsStart, ctx), -1);
+  assert.equal(dns.skipDNSName(bytes, overflowsStart), -1, 'the length limit also applies without a context');
 });
 
 test('strict validation checks whichever of expected ID or query is given, without throwing', () => {
@@ -1091,9 +1091,30 @@ test('SVCB and HTTPS validate registered ServiceMode parameter wire formats', ()
     assert.equal(answerAccepted(type, svcbRdata(1, svcParam(0, [0, 3, 0, 1]), validAlpn, validPort)), false, 'mandatory keys must be strictly increasing');
   }
 
-  // AliasMode ignores SvcParam semantics, but the outer key/value framing remains checked.
-  assert.equal(answerAccepted(64, svcbRdata(0, svcParam(3, [0x01]))), true);
-  assert.equal(answerAccepted(65, svcbRdata(0, svcParam(2, [1]))), true);
+  // AliasMode ignores SvcParam semantics for both RR types, but retains the
+  // common wire-format requirements: complete TLVs and strictly increasing keys.
+  for (const type of [64, 65]) {
+    assert.equal(
+      answerAccepted(type, svcbRdata(0, svcParam(2, [1]), svcParam(3, [0x01]))),
+      true,
+      'AliasMode ignores registered parameter value semantics'
+    );
+    assert.equal(
+      answerAccepted(type, svcbRdata(0, [0, 3, 0])),
+      false,
+      'AliasMode still requires a complete SvcParam header'
+    );
+    assert.equal(
+      answerAccepted(type, svcbRdata(0, [0, 3, 0, 2, 1])),
+      false,
+      'AliasMode still requires the declared SvcParam value bytes'
+    );
+    assert.equal(
+      answerAccepted(type, svcbRdata(0, svcParam(3, [0x01]), svcParam(2, [1]))),
+      false,
+      'AliasMode still requires strictly increasing SvcParam keys'
+    );
+  }
   // Unassigned extension keys remain opaque and forward-compatible.
   assert.equal(answerAccepted(64, svcbRdata(1, svcParam(65400, [1, 2, 3]))), true);
 });
