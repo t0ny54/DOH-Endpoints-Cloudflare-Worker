@@ -469,6 +469,22 @@ test('HTTP errors and content-type failures are classified distinctly from DNS-i
     globalThis.fetch = realFetch;
   }
 });
+test('synchronous upstream body-cancellation failures do not mask HTTP classification', async () => {
+  const realFetch = globalThis.fetch;
+  const node = makeNode('https://locked-body.test/dns-query');
+  globalThis.fetch = async () => ({
+    ok: false,
+    status: 503,
+    body: { cancel() { throw new TypeError('body stream is locked'); } }
+  });
+  try {
+    await assert.rejects(() => dns.relay(node, buildQuery(0x1617), 0x1617, null), /Upstream HTTP 503/);
+    assert.equal(node.lastErrorKind, 'http', 'a synchronous cancellation failure must not mask the HTTP status');
+    assert.equal(node.fail, 1);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
 test('relay requires the exact DNS media type token and permits valid parameters', async () => {
   const realFetch = globalThis.fetch;
   const query = buildQuery(0x1819);
@@ -659,6 +675,26 @@ test('connection-level fetch failures are classified as network failures and cou
     globalThis.fetch = realFetch;
   }
 });
+test('frozen upstream errors are classified without mutating the rejection value', async () => {
+  const realFetch = globalThis.fetch;
+  const node = makeNode('https://immutable-error.test/dns-query');
+  const rejection = Object.freeze(new TypeError('immutable fetch failure'));
+  globalThis.fetch = async () => { throw rejection; };
+  try {
+    await assert.rejects(
+      () => dns.relay(node, buildQuery(0x2122), 0x2122, null),
+      (error) => error === rejection
+    );
+    assert.equal(Object.hasOwn(rejection, 'kind'), false, 'the original error must remain unchanged');
+    assert.deepEqual(
+      [node.lastErrorKind, node.lastError, node.fail, node.timeout, node.score],
+      ['network', 'immutable fetch failure', 1, 0, 88]
+    );
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
 test('lenient cacheTTL bounds a negative answer by its answer-section CNAME chain as well as the SOA', () => {
   const query = buildQuery(0, 'example.com');
   const cname = (ttl) => [0xc0, 0x0c, 0x00, 0x05, 0x00, 0x01,
@@ -941,9 +977,9 @@ test('a body-stream failure during an upstream read is classified as a network f
 
 const wwwName = [3, 0x77, 0x77, 0x77, 0];
 const charString = (s) => [s.length, ...Buffer.from(s, 'ascii')];
-function answerAccepted(type, rdata) {
+function answerAccepted(type, rdata, rrClass = 1) {
   const query = buildQuery(0x5151);
-  const response = buildResponse(query, { answers: [rr(compressedOwner(), type, rdata)] });
+  const response = buildResponse(query, { answers: [rr(compressedOwner(), type, rdata, 60, rrClass)] });
   return dns.validateDNSResponse(response.buffer, 0x5151, query).ok;
 }
 const svcParam = (key, value = []) => [key >> 8, key & 0xff, value.length >> 8, value.length & 0xff, ...value];
@@ -1062,6 +1098,15 @@ test('RRSIG and NSEC RDATA names reject DNS compression', () => {
   );
 });
 
+test('SVCB and HTTPS records are restricted to the IN class (RFC 9460)', () => {
+  for (const type of [64, 65]) {
+    const validRdata = svcbRdata(1);
+    assert.equal(answerAccepted(type, validRdata, 1), true, 'IN-class records remain valid');
+    assert.equal(answerAccepted(type, validRdata, 3), false, 'CHAOS-class records are rejected');
+    assert.equal(answerAccepted(type, validRdata, 4), false, 'HESIOD-class records are rejected');
+  }
+});
+
 test('SVCB and HTTPS validate registered ServiceMode parameter wire formats', () => {
   const validAlpn = svcParam(1, [2, 0x68, 0x32]); // h2
   const validPort = svcParam(3, [0x01, 0xbb]);
@@ -1117,6 +1162,87 @@ test('SVCB and HTTPS validate registered ServiceMode parameter wire formats', ()
   }
   // Unassigned extension keys remain opaque and forward-compatible.
   assert.equal(answerAccepted(64, svcbRdata(1, svcParam(65400, [1, 2, 3]))), true);
+});
+
+test('SVCB and HTTPS validate the newer IANA-registered ServiceMode parameters', () => {
+  const knownEchContents = [
+    1, 0x00, 0x20, // config_id and kem_id
+    0, 1, 0xaa, // one-byte public key
+    0, 4, 0, 1, 0, 1, // one HPKE cipher suite (KDF 1, AEAD 1)
+    0, // maximum_name_length
+    11, ...Buffer.from('example.com'), // public_name
+    0, 0 // empty extensions vector
+  ];
+  const knownEchConfig = [
+    0xfe, 0x0d, knownEchContents.length >> 8, knownEchContents.length & 0xff,
+    ...knownEchContents
+  ];
+  const validEch = svcParam(5, [
+    (knownEchConfig.length >> 8), knownEchConfig.length & 0xff, ...knownEchConfig
+  ]);
+  // An unknown ECHConfig version is opaque but still length-delimited.
+  const futureEchConfig = [0x12, 0x34, 0, 0];
+  const validFutureEch = svcParam(5, [0, futureEchConfig.length, ...futureEchConfig]);
+  const validDohPath = svcParam(7, [...Buffer.from('/dns-query{?dns}')]);
+  const validGroups = svcParam(9, [0, 29, 0, 23]);
+  const validDocPath = svcParam(10, [3, 0x66, 0x6f, 0x6f, 2, 0x61, 0x62]);
+  const validOots = svcParam(12, [4, 0x64, 0x6f, 0x35, 0x33, 100, 3, 0x64, 0x6f, 0x74, 50]);
+
+  for (const type of [64, 65]) {
+    assert.equal(answerAccepted(type, svcbRdata(1, validEch)), true, 'ech validates a complete known-version ECHConfig');
+    assert.equal(answerAccepted(type, svcbRdata(1, validFutureEch)), true, 'unknown ECHConfig versions remain opaque');
+    assert.equal(answerAccepted(type, svcbRdata(1, validDohPath)), true, 'dohpath accepts an absolute-path UTF-8 template containing dns');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(7, [...Buffer.from('/dns-query%5B%5D{?dns}')]))), true, 'dohpath accepts percent-encoded square brackets as path data');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(7, [...Buffer.from('/dns-query[bad]{?dns}')]))), false, 'dohpath rejects a raw left square bracket outside authority syntax');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(7, [...Buffer.from('/dns-query]{?dns}')]))), false, 'dohpath rejects a raw right square bracket outside authority syntax');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(7, [...Buffer.from('/dns-query{?dns}[bad]')]))), false, 'dohpath rejects raw square brackets in the query component');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(7, [...Buffer.from('{/dns}')]))), true, 'dohpath accepts a leading slash expansion operator for its required dns variable');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(7, [...Buffer.from('{/other}{?dns}')]))), false, 'an unrelated optional slash expansion cannot guarantee an absolute :path');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(7, [...Buffer.from('/dns-查询{?dns}')] ))), true, 'dohpath accepts RFC 6570 IRI literal characters');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(7, [...Buffer.from('/dns-\u{E1000}{?dns}')] ))), true, 'dohpath accepts the upper-plane RFC 6570 ucschar range');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(7, [...Buffer.from("/dns-query'{?dns}")] ))), false, 'dohpath rejects raw apostrophes outside RFC 6570 literal grammar');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(7, [...Buffer.from('/dns-query{?dns}\ufdd0')] ))), false, 'dohpath rejects Unicode noncharacters outside RFC 6570 literal ranges');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(7, [...Buffer.from('/dns-query{?dns}\u{E0000}')] ))), false, 'dohpath rejects the excluded U+E0000-E0FFF gap');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(7, [...Buffer.from('/\ufeffdns-query{?dns}')] ))), true, 'dohpath preserves a leading BOM that falls within RFC 6570 ucschar');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(8))), true, 'ohttp is a presence-only empty parameter');
+    assert.equal(answerAccepted(type, svcbRdata(1, validGroups)), true, 'tls-supported-groups accepts unique 16-bit values');
+    assert.equal(answerAccepted(type, svcbRdata(1, validDocPath)), true, 'docpath accepts length-prefixed path segments');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(10))), true, 'docpath permits the root path');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(11))), true, 'pvd is a presence-only empty parameter');
+    assert.equal(answerAccepted(type, svcbRdata(1, validOots)), true, 'oots accepts unique ASCII transport identifiers and weights');
+
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(5, [0, 4, 0xfe, 0x0d, 0, 0]))), false, 'known ECH version requires a valid ECHConfigContents');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(5, [0, 5, 0x12, 0x34, 0, 0]))), false, 'ECHConfigList length must match its contents');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(5, [0, 3, 0x12, 0x34, 0]))), false, 'ECHConfigList must contain a complete ECHConfig header');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(7, []))), false, 'dohpath cannot be empty');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(7, [...Buffer.from('/dns-query{?name}')]))), false, 'dohpath must contain the dns variable');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(7, [...Buffer.from('https://example.test/{?dns}')]))), false, 'dohpath must be relative');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(7, [...Buffer.from('dns-query{?dns}')]))), false, 'dohpath expansion must produce an absolute HTTP :path');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(7, [...Buffer.from('{?dns}')]))), false, 'query-only dohpath templates do not produce an absolute HTTP :path');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(7, [...Buffer.from('/dns-query{?dns')]))), false, 'dohpath URI-template expressions must close');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(7, [0xff]))), false, 'dohpath must be valid UTF-8');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(8, [1]))), false, 'ohttp must be empty');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(9))), false, 'tls-supported-groups cannot be empty');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(9, [0, 29, 0]))), false, 'tls-supported-groups must contain whole 16-bit values');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(9, [0, 29, 0, 29]))), false, 'tls-supported-groups cannot contain duplicates');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(10, [0]))), false, 'docpath segments cannot be empty');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(10, [2, 0x61]))), false, 'docpath segments must fit their length octet');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(11, [1]))), false, 'pvd must be empty');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(12))), false, 'oots must contain at least one entry');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(12, [0]))), false, 'oots protocol identifiers cannot be empty');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(12, [4, 0x64, 0x6f, 0x35, 0x33, 101]))), true, 'oots weights above 100 are clamped by receivers, not treated as malformed');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(12, [4, 0x64, 0x6f, 0x35, 0x33, 255]))), true, 'the full one-octet weight range remains structurally valid');
+    assert.equal(answerAccepted(type, svcbRdata(1, svcParam(12, [1, 0x78, 1, 1, 0x78, 2]))), false, 'oots protocol identifiers cannot be duplicated');
+  }
+
+  // AliasMode ignores the semantics of every SvcParam, including the newer keys.
+  for (const type of [64, 65]) {
+    assert.equal(
+      answerAccepted(type, svcbRdata(0, svcParam(5, [1]), svcParam(7, [0xff]), svcParam(8, [1]))),
+      true,
+      'AliasMode does not apply ServiceMode parameter validators'
+    );
+  }
 });
 
 test('SVCB and HTTPS TargetName fields reject DNS compression', () => {

@@ -1,4 +1,4 @@
-const VERSION = '0.5.0';
+const VERSION = '0.5.1';
 const MAX_DNS_MESSAGE_BYTES = 4096;
 const DNS_HEADER_BYTES = 12;
 const DNS_TOO_SHORT = 'DNS message too short';
@@ -16,6 +16,7 @@ const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', ...NOS
 const DNS_MEDIA_TYPE = 'application/dns-message';
 const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
 const BASE64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const CONFIG = {
   DNS_PATH: '/dns-query',
   EDGE_CACHE_PATH: '/__doh-cache/v1',
@@ -607,17 +608,39 @@ async function relay(node, packet, expectedID, signal) {
       node.timeout += 1;
       penalize(node, CONFIG.SCORE_TIMEOUT_DELTA, 'timeout', false);
     } else {
-      if (err && typeof err === 'object' && !err.kind) err.kind = 'network';
-      penalize(node, CONFIG.SCORE_FAILURE_DELTA, err);
+      penalize(node, CONFIG.SCORE_FAILURE_DELTA, upstreamFailureDetails(err));
     }
     throw err;
   } finally {
     clearTimeout(timeout);
   }
 }
-// cancel() reports failures through its promise, so a single catch covers every case.
+// Normalize arbitrary upstream rejection values without mutating the original error.
+function upstreamFailureDetails(error) {
+  // Fetch and stream implementations may reject with frozen objects or hostile getters. Never
+  // mutate or repeatedly inspect the original value while recording an upstream failure.
+  let message = 'Network failure';
+  let kind = 'network';
+  try {
+    if (typeof error === 'string' && error) {
+      message = error;
+    } else if (error instanceof Error && error.message) {
+      message = error.message;
+    } else if (error && typeof error === 'object') {
+      if (typeof error.message === 'string' && error.message) message = error.message;
+    }
+    if (error && typeof error === 'object' && typeof error.kind === 'string' && error.kind) {
+      kind = error.kind;
+    }
+  } catch (_) {
+    // A hostile proxy/getter is still a network failure; preserve a safe generic description.
+  }
+  return taggedError(message, { kind });
+}
 function discardBody(res) {
-  res.body?.cancel().catch(() => {});
+  // Cancellation is best-effort and must never replace the HTTP/content-type error
+  // that caused the response to be discarded. Streams can throw synchronously when locked.
+  try { res.body?.cancel().catch(() => {}); } catch (_) {}
 }
 function isDNSMessageContentType(value) {
   return String(value || '').split(';', 1)[0].trim().toLowerCase() === DNS_MEDIA_TYPE;
@@ -954,6 +977,241 @@ function readResourceRecord(bytes, offset, context = null) {
 }
 const SINGLE_NAME_TYPES = new Set([2, 3, 4, 5, 7, 8, 9, 12]);
 const PREF_NAME_TYPES = new Set([15, 18, 21, 36]);
+// RFC 9848 carries a TLS ECHConfigList inside the SVCB parameter. Check the
+// redundant vector length and every version/length-delimited ECHConfig, while
+// leaving unknown ECHConfig versions opaque as RFC 9849 requires.
+function validateECHConfigContents(bytes, offset, end) {
+  let pos = offset;
+  if (pos + 5 > end) return false; // config_id, kem_id, and public-key length.
+  pos += 3; // config_id and kem_id.
+  const publicKeyLength = (bytes[pos] << 8) | bytes[pos + 1];
+  pos += 2;
+  if (publicKeyLength === 0 || pos + publicKeyLength + 2 > end) return false;
+  pos += publicKeyLength;
+
+  const cipherSuitesLength = (bytes[pos] << 8) | bytes[pos + 1];
+  pos += 2;
+  if (cipherSuitesLength < 4 || (cipherSuitesLength & 3) !== 0 || pos + cipherSuitesLength + 1 > end) return false;
+  pos += cipherSuitesLength + 1; // Cipher suites and maximum_name_length.
+
+  if (pos >= end) return false;
+  const publicNameLength = bytes[pos++];
+  if (publicNameLength === 0 || pos + publicNameLength + 2 > end) return false;
+  pos += publicNameLength;
+
+  const extensionsLength = (bytes[pos] << 8) | bytes[pos + 1];
+  pos += 2;
+  if (pos + extensionsLength !== end) return false;
+  const extensionTypes = new Set();
+  while (pos < end) {
+    if (pos + 4 > end) return false;
+    const extensionType = (bytes[pos] << 8) | bytes[pos + 1];
+    const extensionLength = (bytes[pos + 2] << 8) | bytes[pos + 3];
+    pos += 4;
+    if (extensionTypes.has(extensionType) || pos + extensionLength > end) return false;
+    extensionTypes.add(extensionType);
+    pos += extensionLength;
+  }
+  return pos === end;
+}
+
+function validateECHConfigList(bytes, offset, length) {
+  if (length < 6) return false; // 2-byte vector length plus one 4-byte ECHConfig header.
+  const end = offset + length;
+  const listLength = (bytes[offset] << 8) | bytes[offset + 1];
+  if (listLength !== length - 2 || listLength < 4) return false;
+  let pos = offset + 2;
+  while (pos < end) {
+    if (pos + 4 > end) return false;
+    const version = (bytes[pos] << 8) | bytes[pos + 1];
+    const configLength = (bytes[pos + 2] << 8) | bytes[pos + 3];
+    pos += 4;
+    if (pos + configLength > end) return false;
+    // Unsupported future versions are skipped by clients. Validate the full
+    // contents only for the ECH version defined by RFC 9849.
+    if (version === 0xfe0d && !validateECHConfigContents(bytes, pos, pos + configLength)) return false;
+    pos += configLength;
+  }
+  return pos === end;
+}
+
+// ASCII literals of RFC 6570 section 2.1, minus '[' and ']'. validateDohPath() rejects those two
+// before calling this function, because RFC 3986 reserves them for IP-literal authority syntax.
+function isUriTemplateLiteralCodePoint(codePoint) {
+  if (codePoint < 0x80) {
+    return codePoint === 0x21 || codePoint === 0x24 || codePoint === 0x26 ||
+      (codePoint >= 0x28 && codePoint <= 0x3b) || codePoint === 0x3d ||
+      (codePoint >= 0x3f && codePoint <= 0x5a) ||
+      codePoint === 0x5f || (codePoint >= 0x61 && codePoint <= 0x7a) || codePoint === 0x7e;
+  }
+  // RFC 6570's ucschar and iprivate ranges; other Unicode code points are
+  // not valid raw URI-template literals even when they are valid UTF-8.
+  return (codePoint >= 0x00a0 && codePoint <= 0xd7ff) ||
+    (codePoint >= 0xe000 && codePoint <= 0xf8ff) ||
+    (codePoint >= 0xf900 && codePoint <= 0xfdcf) ||
+    (codePoint >= 0xfdf0 && codePoint <= 0xffef) ||
+    (codePoint >= 0x10000 && codePoint <= 0x1fffd) ||
+    (codePoint >= 0x20000 && codePoint <= 0x2fffd) ||
+    (codePoint >= 0x30000 && codePoint <= 0x3fffd) ||
+    (codePoint >= 0x40000 && codePoint <= 0x4fffd) ||
+    (codePoint >= 0x50000 && codePoint <= 0x5fffd) ||
+    (codePoint >= 0x60000 && codePoint <= 0x6fffd) ||
+    (codePoint >= 0x70000 && codePoint <= 0x7fffd) ||
+    (codePoint >= 0x80000 && codePoint <= 0x8fffd) ||
+    (codePoint >= 0x90000 && codePoint <= 0x9fffd) ||
+    (codePoint >= 0xa0000 && codePoint <= 0xafffd) ||
+    (codePoint >= 0xb0000 && codePoint <= 0xbfffd) ||
+    (codePoint >= 0xc0000 && codePoint <= 0xcfffd) ||
+    (codePoint >= 0xd0000 && codePoint <= 0xdfffd) ||
+    (codePoint >= 0xe1000 && codePoint <= 0xefffd) ||
+    (codePoint >= 0xf0000 && codePoint <= 0xffffd) ||
+    (codePoint >= 0x100000 && codePoint <= 0x10fffd);
+}
+
+function isUriTemplateVarName(name) {
+  const parts = name.split('.');
+  if (parts.some((part) => part.length === 0)) return false;
+  for (const part of parts) {
+    for (let i = 0; i < part.length; i++) {
+      const ch = part[i];
+      if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+          (ch >= '0' && ch <= '9') || ch === '_') continue;
+      if (ch === '%' && i + 2 < part.length && /^[0-9a-fA-F]{2}$/.test(part.slice(i + 1, i + 3))) {
+        i += 2;
+        continue;
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
+// RFC 9461 requires dohpath to be a relative RFC 6570 URI Template containing
+// the literal `dns` variable. This validates the template grammar and UTF-8;
+// it does not expand the template or decide whether a deployment's final path works.
+function validateDohPath(bytes, offset, end) {
+  let template;
+  try {
+    template = UTF8_DECODER.decode(bytes.subarray(offset, end));
+  } catch {
+    return false;
+  }
+  if (!template || template.startsWith('//') || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(template)) return false;
+  // RFC 9113 :path carries an absolute-path (or '*', which is not a DoH
+  // request target). A leading slash operator guarantees that prefix only
+  // when its expansion includes the required, non-empty `dns` variable.
+  let hasAbsolutePathPrefix = template.startsWith('/');
+  if (!hasAbsolutePathPrefix && template.startsWith('{/')) {
+    const close = template.indexOf('}', 2);
+    if (close !== -1) {
+      hasAbsolutePathPrefix = template.slice(2, close).split(',').some((specifier) => {
+        let name = specifier;
+        if (name.endsWith('*')) name = name.slice(0, -1);
+        else {
+          const modifier = name.lastIndexOf(':');
+          if (modifier !== -1) name = name.slice(0, modifier);
+        }
+        return name === 'dns';
+      });
+    }
+  }
+  if (!hasAbsolutePathPrefix) return false;
+
+  let hasDnsVariable = false;
+  for (let i = 0; i < template.length;) {
+    const ch = template[i];
+    if (ch === '}') return false;
+    if (ch !== '{') {
+      const codePoint = template.codePointAt(i);
+      // Fragments and raw square brackets cannot appear in an HTTP path/query.
+      // RFC 3986 reserves brackets for IP-literal authority syntax; encode them
+      // as %5B/%5D when they are intended as path data.
+      if (ch === '#' || ch === '[' || ch === ']') return false;
+      if (ch === '%') {
+        if (!/^[0-9a-fA-F]{2}$/.test(template.slice(i + 1, i + 3))) return false;
+        i += 3;
+        continue;
+      }
+      if (!isUriTemplateLiteralCodePoint(codePoint)) return false;
+      i += codePoint > 0xffff ? 2 : 1;
+      continue;
+    }
+
+    const close = template.indexOf('}', i + 1);
+    if (close < 0) return false;
+    let expression = template.slice(i + 1, close);
+    if (!expression || expression.includes('{')) return false;
+    // Fragment expansion cannot form an HTTP :path value.
+    if (expression[0] === '#') return false;
+    if ('+./;?&'.includes(expression[0])) expression = expression.slice(1);
+    if (!expression) return false;
+
+    for (let variable of expression.split(',')) {
+      if (!variable) return false;
+      if (variable.endsWith('*')) {
+        variable = variable.slice(0, -1);
+      } else {
+        const modifier = variable.lastIndexOf(':');
+        if (modifier !== -1) {
+          const prefixLength = variable.slice(modifier + 1);
+          if (!/^[1-9][0-9]{0,3}$/.test(prefixLength)) return false;
+          variable = variable.slice(0, modifier);
+        }
+      }
+      if (!isUriTemplateVarName(variable)) return false;
+      if (variable === 'dns') hasDnsVariable = true;
+    }
+    i = close + 1;
+  }
+  return hasDnsVariable;
+}
+
+function validateTLSGroupList(bytes, offset, end) {
+  if (offset === end || ((end - offset) & 1) !== 0) return false;
+  const groups = new Set();
+  for (let pos = offset; pos < end; pos += 2) {
+    const group = (bytes[pos] << 8) | bytes[pos + 1];
+    if (groups.has(group)) return false;
+    groups.add(group);
+  }
+  return true;
+}
+
+function validateDocPath(bytes, offset, end) {
+  let pos = offset;
+  while (pos < end) {
+    const segmentLength = bytes[pos++];
+    if (segmentLength === 0 || pos + segmentLength > end) return false;
+    pos += segmentLength;
+  }
+  return true; // An empty value represents the root path.
+}
+
+// The current IANA `oots` entry points to an Internet-Draft. Keep this small
+// wire-format check separate so it can be revised if that draft is replaced.
+function validateOots(bytes, offset, end) {
+  if (offset === end) return false;
+  const protocols = new Set();
+  let pos = offset;
+  while (pos < end) {
+    const idLength = bytes[pos++];
+    if (idLength === 0 || pos + idLength + 1 > end) return false;
+    let protocol = '';
+    for (let i = 0; i < idLength; i++) {
+      const octet = bytes[pos + i];
+      if (octet > 0x7f) return false;
+      protocol += String.fromCharCode(octet);
+    }
+    if (protocols.has(protocol)) return false;
+    protocols.add(protocol);
+    pos += idLength;
+    // RFC draft-johani-dnsop-svcb-oots-00 requires receivers to clamp
+    // values above 100 to 100, not reject the enclosing SVCB record.
+    pos++;
+  }
+  return pos === end;
+}
+
 function validateRData(bytes, type, rrClass, rdataOffset, rdEnd, context) {
   if (rrClass === 1 && type === 1) return rdEnd - rdataOffset === 4;
   if (rrClass === 1 && type === 28) return rdEnd - rdataOffset === 16;
@@ -1044,7 +1302,8 @@ function validateRData(bytes, type, rrClass, rdataOffset, rdEnd, context) {
     return rdataOffset + 5 + saltLength === rdEnd;
   }
   if (type === 64 || type === 65) {
-    if (rdataOffset + 2 > rdEnd) return false;
+    // RFC 9460 defines SVCB and HTTPS only in the Internet (IN) class.
+    if (rrClass !== 1 || rdataOffset + 2 > rdEnd) return false;
     const svcPriority = (bytes[rdataOffset] << 8) | bytes[rdataOffset + 1];
     let pos = skipUncompressedDNSName(bytes, rdataOffset + 2, rdEnd, context);
     if (pos < 0 || pos > rdEnd) return false;
@@ -1095,9 +1354,23 @@ function validateRData(bytes, type, rrClass, rdataOffset, rdEnd, context) {
         } else if (key === 4) {
           // ipv4hint is a non-empty sequence of four-octet addresses.
           if (valueLength === 0 || (valueLength & 3) !== 0) return false;
+        } else if (key === 5) {
+          // ech is an ECHConfigList, including its redundant 16-bit length prefix.
+          if (!validateECHConfigList(bytes, valueOffset, valueLength)) return false;
         } else if (key === 6) {
           // ipv6hint is a non-empty sequence of sixteen-octet addresses.
           if (valueLength === 0 || (valueLength & 15) !== 0) return false;
+        } else if (key === 7) {
+          if (!validateDohPath(bytes, valueOffset, valueEnd)) return false;
+        } else if (key === 8 || key === 11) {
+          // ohttp and pvd are presence-only parameters with empty values.
+          if (valueLength !== 0) return false;
+        } else if (key === 9) {
+          if (!validateTLSGroupList(bytes, valueOffset, valueEnd)) return false;
+        } else if (key === 10) {
+          if (!validateDocPath(bytes, valueOffset, valueEnd)) return false;
+        } else if (key === 12) {
+          if (!validateOots(bytes, valueOffset, valueEnd)) return false;
         }
       }
 
@@ -1565,7 +1838,6 @@ const UI_STYLE = `
 [hidden]{display:none!important}
 body{margin:0;min-height:100vh;padding:1rem;background:#020617;color:#cbd5e1;font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;line-height:1.5;overflow-x:hidden}
 @media (min-width:768px){body{padding:3rem}}
-body.lang-fa{direction:rtl}
 button,input{font:inherit;color:inherit;margin:0;background:none}
 button{cursor:pointer}
 h1,h2,p{margin:0}
@@ -1702,13 +1974,17 @@ function changeLang(c, persist = true) {
     if (persist) { try { localStorage.setItem(LANG_KEY, c); } catch (_) {} }
     const l = I18N[c];
     document.documentElement.lang = c;
+    // Layout and assistive technology both take the direction from <html dir>; the body inherits it.
+    document.documentElement.dir = c === 'fa' ? 'rtl' : 'ltr';
     document.title = l.pageTitle;
-    document.body.classList.toggle('lang-fa', c === 'fa');
     $('currentLang').innerText = l.curL;
     $('mainTitle').innerText = l.main;
     $('subTag').innerText = l.sub;
     $('labelUrl').innerText = l.urlL;
     $('txtCopy').innerText = l.cpT;
+    // A pending confirmation belongs to the previous language: cancel it so the button and live region agree.
+    clearTimeout(copyTimer);
+    $('copyStatus').innerText = '';
     $('tabList').setAttribute('aria-label', l.tabsLabel);
     $('btnC').innerText = l.tabC;
     $('btnF').innerText = l.tabF;

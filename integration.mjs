@@ -388,6 +388,7 @@ const menuLabels = [...uiHtml.matchAll(/data-lang="([a-z]+)"[^>]*>([^<]*)<\/butt
 assert.deepEqual(menuLabels, Object.keys(table).map((lang) => [lang, escapeText(table[lang].curL)]), 'language menu labels must come from the table');
 assert.ok(uiHtml.includes(`<title>${escapeText(en.pageTitle)}</title>`), 'the document title must render the English pageTitle');
 assert.match(uiScript, /document\.title = l\.pageTitle;/, 'changing language must also change the document title');
+assert.match(uiScript, /document\.documentElement\.dir = c === 'fa' \? 'rtl' : 'ltr';/, 'changing language must also set the document direction');
 assert.match(uiScript, /if \(!open && \$\('langMenu'\)\.contains\(document\.activeElement\)\) \$\('langToggle'\)\.focus\(\);/, 'closing the language menu must keep focus on its toggle');
 assert.match(uiScript, /changeLang\(getStoredLanguage\(\), false\);/, 'loading the page must not store a language choice');
 assert.match(uiScript, /if \(persist\) \{ try \{ localStorage\.setItem/, 'only an explicit choice may be stored');

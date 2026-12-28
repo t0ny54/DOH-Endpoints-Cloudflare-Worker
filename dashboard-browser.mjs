@@ -49,7 +49,7 @@ try {
   try {
     browser = await chromium.launch();
   } catch (err) {
-    throw new Error(`Chromium could not start. Install it with: npx playwright install chromium`, { cause: err });
+    throw new Error('Chromium could not start. Install it with: npx playwright install chromium (or set PLAYWRIGHT_BROWSERS_PATH to a directory whose browser matches this Playwright version).', { cause: err });
   }
   const page = await browser.newPage();
   page.on('pageerror', (err) => problems.push(`pageerror: ${err.message}`));
@@ -64,6 +64,8 @@ try {
     if (!(await page.isVisible('#langMenu'))) await page.click('#langToggle');
     await page.click(`.lang-option[data-lang="${lang}"]`);
     assert.equal(await page.getAttribute('html', 'lang'), lang);
+    assert.equal(await page.getAttribute('html', 'dir'), lang === 'fa' ? 'rtl' : 'ltr', `${lang} must set the document direction`);
+    assert.equal(await page.evaluate(() => getComputedStyle(document.body).direction), lang === 'fa' ? 'rtl' : 'ltr', `${lang} body must inherit the direction`);
     const expectedTabListLabel = {
       fa: 'گزینه‌های راه‌اندازی مرورگر',
       zh: '浏览器设置选项',
@@ -141,6 +143,10 @@ try {
   }
   assert.equal(await page.innerText('#txtCopy'), '已复制!');
   assert.equal(await page.textContent('#copyStatus'), '已复制!', 'copy confirmation must reach the live region in Chinese');
+  await page.click('#langToggle');
+  await page.click('.lang-option[data-lang="en"]');
+  assert.equal(await page.innerText('#txtCopy'), 'COPY ENDPOINT', 'switching language resets the button');
+  assert.equal(await page.textContent('#copyStatus'), '', 'switching language must clear the live region too');
 
   // A stored value that names an inherited property must fall back to English, not render "undefined".
   for (const stored of ['constructor', 'toString', '__proto__']) {

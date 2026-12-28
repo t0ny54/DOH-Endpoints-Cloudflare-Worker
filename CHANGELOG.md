@@ -1,30 +1,37 @@
 # Changelog
 
-## 0.5.0 — review pass (24 December 2026)
+## 0.5.1 — maintenance review (28 December 2026)
 
-Version unchanged at 0.5.0. This entry records the latest review only.
+The version stays at `0.5.1`. This is the only entry kept in this file.
 
-### Scope
+### Removed
 
-All 13 project files were read in full: `Worker.js`, `test.mjs`, `integration.mjs`, `test-helpers.mjs`, `wrangler-smoke.mjs`, `dashboard-browser.mjs`, `README.md`, `CHANGELOG.md`, `package.json`, `package-lock.json`, `wrangler.toml`, `.gitignore` and `LICENSE`. `package-lock.json` is generated, so it was checked structurally: all 92 entries carry a version, a registry URL and an integrity hash, no package appears at two versions, and the root `wrangler` pin (4.143.0) matches `package.json`.
+- **Dashboard `lang-fa` body class.** The class and its `body.lang-fa{direction:rtl}` rule duplicated what `<html dir>` already does. The body inherits the direction from `<html dir>`, which the language switch sets, so the class had no effect. Confirmed in Chromium: the Persian body computes `direction: rtl` with the class removed.
 
-### Findings
+### Fixed
 
-- **Dead and redundant code:** none found. All 117 top-level declarations in `Worker.js` are referenced from production code, all 23 `CONFIG` keys are read, and all 21 `__internals` exports are exercised by a test. Two test-only paths are intentionally kept: the default parameters of `isBetterDegraded` and the lenient mode of `validateDNSResponse`.
-- **Bugs and conflicts:** none confirmed. Random and mutated input was fuzzed: 150,000 DNS packets through `parseDNSQuestion`, `validateDNSResponse`, `patchDNSResponseForAge` and `normalizeQueryForKey`; 20,000 strings through `rateLimitKey`; 20,000 through `decodeBase64Url`. None raised an exception other than the intended 400-class client errors.
-- **Documentation:** every numeric and behavioural claim in `README.md` was checked against the code and the tests, and none conflicts with them. The Cloudflare Workers limits it quotes (Free and Paid request, CPU, memory and subrequest limits) match Cloudflare's current published documentation.
-- **Optimization:** the hot path was re-evaluated. The buffer copy on every cache hit is required, because cached bodies must never be mutated. The L1 re-check after the asynchronous L2 lookup is required for correctness. The remaining per-request work is small, so no change was judged worth the regression risk.
+- **Stale copy confirmation after a language switch.** If the language changed during the two-second "link captured" confirmation, the button switched to the new language while the screen-reader live region (`role="status"`) kept the previous language's text. Changing language now cancels the pending confirmation and clears the live region, so both always agree.
 
-### Changes
+### Tests
 
-- `CHANGELOG.md`: rewritten to contain only this entry.
-- `README.md`, `Worker.js`, `test.mjs`, `integration.mjs`, `test-helpers.mjs`, `wrangler-smoke.mjs`, `dashboard-browser.mjs`, `package.json`, `package-lock.json`, `wrangler.toml`, `LICENSE` and `.gitignore`: unchanged.
+- `dashboard-browser.mjs` now asserts that the body's computed direction follows `<html dir>` for each language, and that a language switch clears the copy confirmation in both the button and the live region. The live-region assertion fails on the previous `Worker.js` and passes on this one.
+
+### Review findings with no change made
+
+- **Dead or redundant code:** only the `lang-fa` class above. Every top-level declaration, `CONFIG` key, `__internals` export and CSS class selector is referenced. No import is unused.
+- **Bugs:** no other functional defect was found in DNS parsing and validation, the cache layers, the parallel race, TTL ageing, the rate limiter, HTTP routing or the dashboard script. A fuzz run of 240,000 parser and validator calls on mutated and truncated packets raised no exception.
+- **Conflicts:** the version agrees in `package.json`, both `package-lock.json` version fields, `Worker.js` and the README. The README, comments and tests agree with the code.
+- **Optimization:** no change with a clear and safe benefit was identified. The cache-hit path copies a buffer only where the transaction ID or TTLs must change. Full revalidation of L2 entries is deliberate, because cache contents are not trusted.
 
 ### Verification
 
-- `node --test test.mjs`: 88/88 passed (Node.js 22.24.0).
+Run on Node.js v22.24.0. The browser check ran in Chromium with Playwright 1.63.0.
+
+- `node --check` passed for all six JavaScript modules.
+- `node --test test.mjs`: 92 of 92 passed.
 - `node integration.mjs`: passed.
-- `node --check`: passed for all six JavaScript modules.
-- `npm ci` followed by `node wrangler-smoke.mjs`: passed against the real `workerd` runtime of the locked `wrangler@4.143.0`.
-- `dashboard-browser.mjs` with Playwright 1.63.0 and Chromium 1243: passed, with the Content-Security-Policy enforced by the browser.
-- Not run: `npm audit`.
+- `dashboard-browser.mjs`: passed on the modified code, and fails on the previous `Worker.js`.
+
+Not verified: `npm run test:wrangler` (Wrangler is not installed and the npm registry is unreachable from this environment), `npm audit`, a live `wrangler deploy`, and the external Cloudflare and IANA statements quoted in the README.
+
+Files changed: `Worker.js`, `dashboard-browser.mjs`, `README.md`, `CHANGELOG.md`.
