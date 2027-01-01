@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { __internals as dns } from './Worker.js';
-import { buildQuery, encodeName, localKey, edgeKey } from './test-helpers.mjs';
+import { buildQuery, encodeName, localKey, edgeKey, aRecord, soaRecord, rrsigRData, nsec3RData, readAuthorityRecords, rr, compressedOwner } from './test-helpers.mjs';
 test('Wrangler smoke test rejects hostname and malformed IP overrides before launch', () => {
   const scriptPath = fileURLToPath(new URL('./wrangler-smoke.mjs', import.meta.url));
   for (const host of ['example.test', '999.999.999.999', '127.0.0.1;echo injected', 'fe80::1%eth0']) {
@@ -18,42 +18,9 @@ test('Wrangler smoke test rejects hostname and malformed IP overrides before lau
   }
 });
 
-function makeNode(url) {
-  return {
-    url,
-    score: 100,
-    ok: 0,
-    fail: 0,
-    timeout: 0,
-    lastLatencyMs: null,
-    ewmaLatencyMs: null,
-    lastError: null,
-    lastErrorKind: null
-  };
-}
+// Test nodes come from the production factory, so their shape cannot drift from RESOLVER_NODES.
 function optRecord() {
   return [0x00, 0x00, 0x29, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-}
-function aRecord(ip, ttl = 300) {
-  return [
-    0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01,
-    ttl >>> 24, (ttl >>> 16) & 0xff, (ttl >>> 8) & 0xff, ttl & 0xff,
-    0x00, 0x04, ...ip.split('.').map(Number)
-  ];
-}
-function soaRecord(ttl = 60, minimum = 30) {
-  return [
-    0xc0, 0x0c, 0x00, 0x06, 0x00, 0x01,
-    ttl >>> 24, (ttl >>> 16) & 0xff, (ttl >>> 8) & 0xff, ttl & 0xff,
-    0x00, 0x24,
-    0x02, 0x6e, 0x73, 0x00,
-    0x0a, 0x68, 0x6f, 0x73, 0x74, 0x6d, 0x61, 0x73, 0x74, 0x65, 0x72, 0x00,
-    0x00, 0x00, 0x00, 0x01,
-    0x00, 0x00, 0x0e, 0x10,
-    0x00, 0x00, 0x01, 0x2c,
-    0x00, 0x09, 0x3a, 0x80,
-    minimum >>> 24, (minimum >>> 16) & 0xff, (minimum >>> 8) & 0xff, minimum & 0xff
-  ];
 }
 function cacheTTL(responseBuffer) {
   return dns.validateDNSResponse(responseBuffer, null, null).cacheTTL;
@@ -181,7 +148,7 @@ test('patchDNSResponseForAge rewrites the ID, ages record TTLs, restores questio
     additional: [optRecord()]
   });
   const clientQuery = buildQuery(0xbeef, 'ExAmPlE.CoM');
-  const aged = new Uint8Array(dns.patchDNSResponseForAge(stored.buffer, 0xbeef, 100, clientQuery));
+  const aged = new Uint8Array(dns.patchDNSResponseForAge(stored.buffer, 0xbeef, 100_000, clientQuery));
   assert.equal((aged[0] << 8) | aged[1], 0xbeef);
   assert.deepEqual([...aged.slice(12, 12 + 13)], [...clientQuery.slice(12, 12 + 13)]);
   const ttlAt = (bytes) => {
@@ -191,7 +158,7 @@ test('patchDNSResponseForAge rewrites the ID, ages record TTLs, restores questio
       + (bytes[record.rdataOffset - 4] << 8) + bytes[record.rdataOffset - 3];
   };
   assert.equal(ttlAt(aged), 200);
-  const expired = new Uint8Array(dns.patchDNSResponseForAge(stored.buffer, 1, 10_000, clientQuery));
+  const expired = new Uint8Array(dns.patchDNSResponseForAge(stored.buffer, 1, 10_000_000, clientQuery));
   assert.equal(ttlAt(expired), 0);
   assert.deepEqual([...aged.slice(-11)], optRecord());
   const fresh = new Uint8Array(dns.patchDNSResponseForAge(stored.buffer, 1, 0, null));
@@ -217,36 +184,10 @@ test('edge cache keys ignore case and transaction ID', async () => {
   const b = await edgeKey(buildQuery(999, 'EXAMPLE.COM'));
   assert.equal(a, b);
 });
-function rr(owner, type, rdata, ttl = 60, rrClass = 1) {
-  return [
-    ...owner,
-    type >> 8, type & 0xff,
-    rrClass >> 8, rrClass & 0xff,
-    ttl >>> 24, (ttl >>> 16) & 0xff, (ttl >>> 8) & 0xff, ttl & 0xff,
-    rdata.length >> 8, rdata.length & 0xff,
-    ...rdata
-  ];
-}
-function compressedOwner() {
-  return [0xc0, 0x0c];
-}
 function aaaaRData() {
   return [
     0x20,0x01,0x0d,0xb8,0x00,0x00,0x00,0x00,
     0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01
-  ];
-}
-function rrsigRData() {
-  return [
-    0x00,0x01,
-    0x08,
-    0x03,
-    0x00,0x00,0x00,0x3c,
-    0x65,0x53,0x12,0x34,
-    0x65,0x52,0x12,0x34,
-    0x12,0x34,
-    ...encodeName('example.com'),
-    0xaa,0xbb
   ];
 }
 function dnskeyRData() {
@@ -438,12 +379,12 @@ test('L1 cache expires entries and evicts the least-recently-used item', () => {
 test('HTTP errors and content-type failures are classified distinctly from DNS-invalid payloads', async () => {
   const realFetch = globalThis.fetch;
   try {
-    let node = makeNode('https://http.test/dns-query');
+    let node = dns.createResolverNode('https://http.test/dns-query');
     globalThis.fetch = async () => new Response('bad gateway', { status: 503 });
     await assert.rejects(() => dns.relay(node, buildQuery(0x1616), 0x1616, null));
     assert.match(node.lastError, /^Upstream HTTP 503/);
     assert.equal(node.lastErrorKind, 'http');
-    node = makeNode('https://content-type.test/dns-query');
+    node = dns.createResolverNode('https://content-type.test/dns-query');
     globalThis.fetch = async () => new Response('<html>oops</html>', {
       status: 200,
       headers: { 'content-type': 'text/html' }
@@ -451,7 +392,7 @@ test('HTTP errors and content-type failures are classified distinctly from DNS-i
     await assert.rejects(() => dns.relay(node, buildQuery(0x1717), 0x1717, null));
     assert.equal(node.lastError, 'Upstream returned an invalid content type');
     assert.equal(node.lastErrorKind, 'content-type');
-    node = makeNode('https://oversized.test/dns-query');
+    node = dns.createResolverNode('https://oversized.test/dns-query');
     globalThis.fetch = async () => new Response(
       new ReadableStream({
         start(controller) {
@@ -471,7 +412,7 @@ test('HTTP errors and content-type failures are classified distinctly from DNS-i
 });
 test('synchronous upstream body-cancellation failures do not mask HTTP classification', async () => {
   const realFetch = globalThis.fetch;
-  const node = makeNode('https://locked-body.test/dns-query');
+  const node = dns.createResolverNode('https://locked-body.test/dns-query');
   globalThis.fetch = async () => ({
     ok: false,
     status: 503,
@@ -490,7 +431,7 @@ test('relay requires the exact DNS media type token and permits valid parameters
   const query = buildQuery(0x1819);
   const validBody = buildResponse(query, { answers: [aRecord('1.2.3.4')] });
   try {
-    const goodNode = makeNode('https://content-type-parameters.test/dns-query');
+    const goodNode = dns.createResolverNode('https://content-type-parameters.test/dns-query');
     globalThis.fetch = async () => new Response(validBody, {
       status: 200,
       headers: { 'content-type': ' Application/DNS-Message ; charset=binary' }
@@ -498,7 +439,7 @@ test('relay requires the exact DNS media type token and permits valid parameters
     const good = await dns.relay(goodNode, query, 0x1819, null);
     assert.equal(good.rcode, 0);
 
-    const badNode = makeNode('https://content-type-prefix.test/dns-query');
+    const badNode = dns.createResolverNode('https://content-type-prefix.test/dns-query');
     globalThis.fetch = async () => new Response(validBody, {
       status: 200,
       headers: { 'content-type': 'application/dns-message-fake' }
@@ -506,7 +447,7 @@ test('relay requires the exact DNS media type token and permits valid parameters
     await assert.rejects(() => dns.relay(badNode, query, 0x1819, null));
     assert.equal(badNode.lastErrorKind, 'content-type');
 
-    const missingNode = makeNode('https://content-type-missing.test/dns-query');
+    const missingNode = dns.createResolverNode('https://content-type-missing.test/dns-query');
     globalThis.fetch = async () => new Response(validBody, { status: 200 });
     await assert.rejects(() => dns.relay(missingNode, query, 0x1819, null));
     assert.equal(missingNode.lastErrorKind, 'content-type');
@@ -521,9 +462,9 @@ test('NXDOMAIN vs NOERROR race timing respects the grace window', async () => {
   dns.CONFIG.NXDOMAIN_GRACE_MS = 60;
   dns.CONFIG.UPSTREAM_TIMEOUT_MS = 500;
   const nodes = [
-    makeNode('https://race/nxdomain'),
-    makeNode('https://race/noerror-fast'),
-    makeNode('https://race/noerror-slow')
+    dns.createResolverNode('https://race/nxdomain'),
+    dns.createResolverNode('https://race/noerror-fast'),
+    dns.createResolverNode('https://race/noerror-slow')
   ];
   const query = buildQuery(0x1919);
   try {
@@ -554,9 +495,9 @@ test('NXDOMAIN vs NOERROR race timing respects the grace window', async () => {
     const early = await dns.resolveWithParallelRace(nodes, query, 0x1919);
     assert.equal(early.rcode, 0);
     const lateNodes = [
-      makeNode('https://race/nxdomain'),
-      makeNode('https://race/noerror-slow-a'),
-      makeNode('https://race/noerror-slow-b')
+      dns.createResolverNode('https://race/nxdomain'),
+      dns.createResolverNode('https://race/noerror-slow-a'),
+      dns.createResolverNode('https://race/noerror-slow-b')
     ];
     globalThis.fetch = async (url, { signal } = {}) => {
       const nx = String(url).endsWith('nxdomain');
@@ -643,6 +584,146 @@ test('isBetterDegraded falls back to score when rcodes differ and neither is SER
   assert.equal(dns.isBetterDegraded(mk(2, 500), B, mk(4, 10), A), true);
   assert.equal(dns.isBetterDegraded(mk(4, 10), A, mk(2, 500), B), false);
 });
+test('patchDNSResponseForAge clamps authority SOA TTLs to SOA MINIMUM before aging', () => {
+  const query = buildQuery(0x2527, 'negative.example');
+  const negative = buildResponse(query, { rcode: 3, authority: [soaRecord(60, 30)] });
+  const soaOffset = dns.skipDNSName(negative, 12) + 4;
+  const soaTTLAt = (packet) => dns.readResourceRecord(packet, soaOffset).ttl;
+  const fresh = new Uint8Array(dns.patchDNSResponseForAge(negative.buffer, 0x2527, 0, query));
+  assert.equal(soaTTLAt(fresh), 30, 'the forwarded negative SOA TTL is capped by SOA.MINIMUM');
+  const fractional = new Uint8Array(dns.patchDNSResponseForAge(negative.buffer, 0x2527, 5_500, query));
+  assert.equal(soaTTLAt(fractional), 24, 'the capped negative TTL is then aged from exact milliseconds');
+
+  const lowerSOA = buildResponse(query, { rcode: 3, authority: [soaRecord(20, 60)] });
+  const lowerOffset = dns.skipDNSName(lowerSOA, 12) + 4;
+  const lowerFresh = new Uint8Array(dns.patchDNSResponseForAge(lowerSOA.buffer, 0x2527, 0, query));
+  assert.equal(dns.readResourceRecord(lowerFresh, lowerOffset).ttl, 20, 'a lower SOA RR TTL remains the limiting value');
+
+  const soaQuery = buildQuery(0x2528, 'negative.example', 6);
+  const soaAnswer = buildResponse(soaQuery, { answers: [soaRecord(60, 30)] });
+  const soaAnswerOffset = dns.skipDNSName(soaAnswer, 12) + 4;
+  const positiveSOA = new Uint8Array(dns.patchDNSResponseForAge(soaAnswer.buffer, 0x2528, 0, soaQuery));
+  assert.equal(dns.readResourceRecord(positiveSOA, soaAnswerOffset).ttl, 60,
+    'an SOA queried as ordinary answer data is not treated as a negative-cache SOA');
+});
+
+test('readAuthorityRecords returns only the authority section, not answers or additional records', () => {
+  const query = buildQuery(0x2530, 'scope.example');
+  const response = buildResponse(query, {
+    rcode: 3,
+    answers: [rr(compressedOwner(), 5, [0xc0, 0x0c], 77)],
+    authority: [soaRecord(60, 30)],
+    additional: [optRecord()]
+  });
+  assert.deepEqual(readAuthorityRecords(response), [{ type: 6, ttl: 60 }]);
+});
+
+test('patchDNSResponseForAge caps authority denial proofs and matches signatures to each RRset', () => {
+  const query = buildQuery(0x2529, 'dnssec-negative.example');
+  const response = buildResponse(query, {
+    rcode: 3,
+    authority: [
+      soaRecord(900, 86_400),
+      rr(compressedOwner(), 47, nsecRData(), 86_400),
+      rr(compressedOwner(), 50, nsec3RData(), 86_400),
+      rr(compressedOwner(), 46, rrsigRData(6, 86_400), 86_400),
+      rr(compressedOwner(), 46, rrsigRData(47, 86_400), 86_400),
+      rr(compressedOwner(), 46, rrsigRData(50, 86_400), 86_400)
+    ]
+  });
+  const fresh = new Uint8Array(dns.patchDNSResponseForAge(response.buffer, 0x2529, 0, query));
+  assert.deepEqual(readAuthorityRecords(fresh), [
+    { type: 6, ttl: 900 },
+    { type: 47, ttl: 900 },
+    { type: 50, ttl: 900 },
+    { type: 46, ttl: 900 },
+    { type: 46, ttl: 900 },
+    { type: 46, ttl: 900 }
+  ], 'SOA, NSEC, NSEC3 and signatures covering them share the RFC 2308/9077 negative lifetime');
+
+  const aged = new Uint8Array(dns.patchDNSResponseForAge(response.buffer, 0x2529, 5_500, query));
+  assert.deepEqual(readAuthorityRecords(aged), [
+    { type: 6, ttl: 894 },
+    { type: 47, ttl: 894 },
+    { type: 50, ttl: 894 },
+    { type: 46, ttl: 894 },
+    { type: 46, ttl: 894 },
+    { type: 46, ttl: 894 }
+  ], 'proof and signature TTLs age from the same race-start timestamp');
+
+});
+test('patchDNSResponseForAge keeps each denial RRset and its signatures at the same conservative TTL', () => {
+  const query = buildQuery(0x252a, 'dnssec-negative.example');
+  const mismatchedProofTTLs = buildResponse(query, {
+    rcode: 3,
+    authority: [
+      soaRecord(900, 86_400),
+      rr(compressedOwner(), 47, nsecRData(), 120),
+      rr(compressedOwner(), 50, nsec3RData(), 180),
+      rr(compressedOwner(), 46, rrsigRData(6, 86_400), 86_400),
+      rr(compressedOwner(), 46, rrsigRData(47, 86_400), 86_400),
+      rr(compressedOwner(), 46, rrsigRData(50, 86_400), 60)
+    ]
+  });
+  const fresh = new Uint8Array(dns.patchDNSResponseForAge(mismatchedProofTTLs.buffer, 0x252a, 0, query));
+  assert.deepEqual(readAuthorityRecords(fresh), [
+    { type: 6, ttl: 900 },
+    { type: 47, ttl: 120 },
+    { type: 50, ttl: 60 },
+    { type: 46, ttl: 900 },
+    { type: 46, ttl: 120 },
+    { type: 46, ttl: 60 }
+  ], 'each covering signature must match its own RRset, preserving the shorter side of a mismatch');
+  const aged = new Uint8Array(dns.patchDNSResponseForAge(mismatchedProofTTLs.buffer, 0x252a, 5_500, query));
+  assert.deepEqual(readAuthorityRecords(aged), [
+    { type: 6, ttl: 894 },
+    { type: 47, ttl: 114 },
+    { type: 50, ttl: 54 },
+    { type: 46, ttl: 894 },
+    { type: 46, ttl: 114 },
+    { type: 46, ttl: 54 }
+  ], 'paired proof/signature TTLs remain equal after fractional ageing');
+});
+test('RRSIG pairs with its RRset by canonical owner name, ignoring ASCII case (RFC 4034)', () => {
+  // The NSEC owner and the RRSIG covering it differ only in letter case: they name the same RRset, so the
+  // signature must take the NSEC's shorter TTL. A signature for a different owner keeps its own TTL.
+  const query = buildQuery(0x2531, 'foo.example.com');
+  const response = buildResponse(query, {
+    rcode: 3,
+    authority: [
+      soaRecord(900, 900),
+      rr(encodeName('Foo.Example.COM'), 47, nsecRData(), 120),
+      rr(encodeName('foo.example.com'), 46, rrsigRData(47, 900), 900),
+      rr(encodeName('other.example.com'), 46, rrsigRData(47, 900), 900)
+    ]
+  });
+  const fresh = new Uint8Array(dns.patchDNSResponseForAge(response.buffer, 0x2531, 0, query));
+  assert.deepEqual(readAuthorityRecords(fresh), [
+    { type: 6, ttl: 900 },
+    { type: 47, ttl: 120 },
+    { type: 46, ttl: 120 },
+    { type: 46, ttl: 900 }
+  ], 'a case-only difference in owner names must still pair the signature with its RRset');
+});
+
+test('patchDNSResponseForAge rounds fractional elapsed milliseconds down from the remaining TTL', () => {
+  const query = buildQuery(0x2525, 'fractional-age.example');
+  const stored = buildResponse(query, {
+    answers: [aRecord('1.2.3.4', 60)],
+    authority: [soaRecord(60, 60)],
+    additional: [optRecord()]
+  });
+  const answerTTL = (ageMs) => {
+    const aged = new Uint8Array(dns.patchDNSResponseForAge(stored.buffer, 0x2525, ageMs, query));
+    const answer = dns.readResourceRecord(aged, dns.skipDNSName(aged, 12) + 4);
+    return answer.ttl;
+  };
+  assert.equal(answerTTL(5_000), 55, 'an exact five-second age leaves 55 seconds');
+  assert.equal(answerTTL(5_500), 54, 'a fractional age rounds the remaining TTL down');
+  assert.equal(answerTTL(59_000), 1, 'a full remaining second is preserved');
+  assert.equal(answerTTL(59_500), 0, 'less than one second remaining is advertised as zero');
+  assert.equal(answerTTL(60_000), 0, 'an expired record remains at zero');
+});
 test('patchDNSResponseForAge normalizes top-bit TTLs even when age is zero', () => {
   const query = buildQuery(0x2526, 'example.com');
   const topBitCname = [0xc0, 0x0c, 0x00, 0x05, 0x00, 0x01, 0xff, 0xff, 0xff, 0xff, 0x00, 0x02, 0xc0, 0x0c];
@@ -662,7 +743,7 @@ test('patchDNSResponseForAge normalizes top-bit TTLs even when age is zero', () 
 });
 test('connection-level fetch failures are classified as network failures and count as failures', async () => {
   const realFetch = globalThis.fetch;
-  const node = makeNode('https://network.test/dns-query');
+  const node = dns.createResolverNode('https://network.test/dns-query');
   globalThis.fetch = async () => { throw new TypeError('fetch failed'); };
   try {
     await assert.rejects(() => dns.relay(node, buildQuery(0x2121), 0x2121, null));
@@ -677,7 +758,7 @@ test('connection-level fetch failures are classified as network failures and cou
 });
 test('frozen upstream errors are classified without mutating the rejection value', async () => {
   const realFetch = globalThis.fetch;
-  const node = makeNode('https://immutable-error.test/dns-query');
+  const node = dns.createResolverNode('https://immutable-error.test/dns-query');
   const rejection = Object.freeze(new TypeError('immutable fetch failure'));
   globalThis.fetch = async () => { throw rejection; };
   try {
@@ -714,7 +795,7 @@ test('a timeout records lastError and lastErrorKind through penalize() alone and
   const realFetch = globalThis.fetch;
   const previousTimeout = dns.CONFIG.UPSTREAM_TIMEOUT_MS;
   dns.CONFIG.UPSTREAM_TIMEOUT_MS = 15;
-  const node = makeNode('https://timeout2.test/dns-query');
+  const node = dns.createResolverNode('https://timeout2.test/dns-query');
   globalThis.fetch = (_url, { signal } = {}) => new Promise((_resolve, reject) => {
     signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
   });
@@ -730,7 +811,7 @@ test('a timeout records lastError and lastErrorKind through penalize() alone and
 test('a cold-miss race reports one attempt per upstream, and a winner does not penalize aborted losers', async () => {
   const realFetch = globalThis.fetch;
   const query = buildQuery(0x2323);
-  const nodes = [makeNode('https://w/fast'), makeNode('https://w/slow-a'), makeNode('https://w/slow-b')];
+  const nodes = [dns.createResolverNode('https://w/fast'), dns.createResolverNode('https://w/slow-a'), dns.createResolverNode('https://w/slow-b')];
   globalThis.fetch = (url, { signal } = {}) => new Promise((resolve, reject) => {
     const fast = String(url).endsWith('fast');
     const timer = setTimeout(() => resolve(new Response(buildResponse(query, { answers: [aRecord('1.2.3.4')] }), {
@@ -777,7 +858,7 @@ test('cache-key derivation and patchDNSResponseForAge never mutate their input b
   assert.deepEqual([...packet], before);
   const stored = buildResponse(buildQuery(0, 'example.com'), { answers: [aRecord('1.2.3.4', 300)] });
   const storedBefore = [...stored];
-  const patched = new Uint8Array(dns.patchDNSResponseForAge(stored.buffer, 0xabcd, 50, buildQuery(1, 'EXAMPLE.com')));
+  const patched = new Uint8Array(dns.patchDNSResponseForAge(stored.buffer, 0xabcd, 50_000, buildQuery(1, 'EXAMPLE.com')));
   assert.deepEqual([...stored], storedBefore);
   assert.notEqual(patched.buffer, stored.buffer);
   assert.equal((patched[0] << 8) | patched[1], 0xabcd);
@@ -823,8 +904,9 @@ test('patchDNSResponseForAge ages every record of a DNSSEC-heavy answer and leav
     authority: [soaRecord(60, 30)],
     additional: [optRecord()]
   });
-  const age = 25;
-  const aged = new Uint8Array(dns.patchDNSResponseForAge(stored.buffer, 0x2727, age, query));
+  const ageMs = 25_000;
+  const wholeElapsedSeconds = 25;
+  const aged = new Uint8Array(dns.patchDNSResponseForAge(stored.buffer, 0x2727, ageMs, query));
   // Lengths never change, so both buffers share record offsets.
   const records = (bytes) => {
     const out = [];
@@ -848,7 +930,8 @@ test('patchDNSResponseForAge ages every record of a DNSSEC-heavy answer and leav
     if (before[i].type === 41) {
       assert.equal(after[i].ttl, before[i].ttl, 'OPT record flags must not be aged');
     } else {
-      assert.equal(after[i].ttl, Math.max(0, before[i].ttl - age), `TTL of record ${i} (type ${before[i].type})`);
+      const sourceTTL = before[i].type === 6 ? Math.min(before[i].ttl, 30) : before[i].ttl;
+      assert.equal(after[i].ttl, Math.max(0, sourceTTL - wholeElapsedSeconds), `TTL of record ${i} (type ${before[i].type})`);
     }
   }
   assert.deepEqual([...aged.slice(0, 2)], [0x27, 0x27]);
@@ -883,7 +966,7 @@ test('OPT extended RCODE is combined with the header RCODE (RFC 6891 section 6.1
   assert.equal(dns.validateDNSResponse(buildResponse(query, { rcode: 3, additional: [plainOpt] }).buffer, 0x4242, query).rcode, 3);
   // Relay treats the extended RCODE as a degraded answer, not a usable one.
   const realFetch = globalThis.fetch;
-  const node = makeNode('https://badvers.test/dns-query');
+  const node = dns.createResolverNode('https://badvers.test/dns-query');
   globalThis.fetch = async () => new Response(noAnswer, {
     status: 200,
     headers: { 'content-type': 'application/dns-message' }
@@ -933,7 +1016,7 @@ test('relay classifies a wrong-ID answer as dns-invalid and penalizes that upstr
   const realFetch = globalThis.fetch;
   const query = buildQuery(0x4141);
   const forged = buildResponse(buildQuery(0x4142), { answers: [aRecord('6.6.6.6')] });
-  const node = makeNode('https://forged.test/dns-query');
+  const node = dns.createResolverNode('https://forged.test/dns-query');
   globalThis.fetch = async () => new Response(forged, {
     status: 200,
     headers: { 'content-type': 'application/dns-message' }
@@ -948,7 +1031,7 @@ test('relay classifies a wrong-ID answer as dns-invalid and penalizes that upstr
 
 test('relay refuses an upstream whose declared length exceeds the DNS maximum', async () => {
   const realFetch = globalThis.fetch;
-  const node = makeNode('https://declared-large.test/dns-query');
+  const node = dns.createResolverNode('https://declared-large.test/dns-query');
   globalThis.fetch = async () => new Response(new Uint8Array(8), {
     status: 200,
     headers: { 'content-type': 'application/dns-message', 'content-length': '70000' }
@@ -963,7 +1046,7 @@ test('relay refuses an upstream whose declared length exceeds the DNS maximum', 
 
 test('a body-stream failure during an upstream read is classified as a network failure', async () => {
   const realFetch = globalThis.fetch;
-  const node = makeNode('https://reset.test/dns-query');
+  const node = dns.createResolverNode('https://reset.test/dns-query');
   globalThis.fetch = async () => new Response(new ReadableStream({
     start(controller) { controller.error(new Error('connection reset')); }
   }), { status: 200, headers: { 'content-type': 'application/dns-message' } });
@@ -990,7 +1073,7 @@ test('relay timeout also cancels a stalled upstream response-body stream', async
   const previousTimeout = dns.CONFIG.UPSTREAM_TIMEOUT_MS;
   dns.CONFIG.UPSTREAM_TIMEOUT_MS = 20;
   let bodyCancelled = false;
-  const node = makeNode('https://stalled-body.test/dns-query');
+  const node = dns.createResolverNode('https://stalled-body.test/dns-query');
   globalThis.fetch = async () => new Response(new ReadableStream({
     start(controller) { controller.enqueue(new Uint8Array([1, 2, 3])); },
     cancel() { bodyCancelled = true; }
@@ -1358,7 +1441,7 @@ test('skipDNSName rejects a name cut off before its terminator and reserved labe
 test('a truncated answer never beats a complete answer from a slower upstream', async () => {
   const realFetch = globalThis.fetch;
   const query = buildQuery(0x2828);
-  const nodes = [makeNode('https://tc/fast'), makeNode('https://tc/full')];
+  const nodes = [dns.createResolverNode('https://tc/fast'), dns.createResolverNode('https://tc/full')];
   globalThis.fetch = async (url) => {
     const fast = String(url).endsWith('fast');
     await new Promise((resolve) => setTimeout(resolve, fast ? 0 : 40));
@@ -1378,7 +1461,7 @@ test('a truncated answer never beats a complete answer from a slower upstream', 
 test('a truncated answer is relayed only when no complete answer arrives', async () => {
   const realFetch = globalThis.fetch;
   const query = buildQuery(0x2929);
-  const nodes = [makeNode('https://tc-only/a'), makeNode('https://tc-only/b')];
+  const nodes = [dns.createResolverNode('https://tc-only/a'), dns.createResolverNode('https://tc-only/b')];
   globalThis.fetch = async () => {
     const body = buildResponse(query, { answers: [aRecord('3.3.3.3')] });
     body[2] |= 0x02;
@@ -1405,8 +1488,8 @@ test('degraded-answer ties follow the supplied race order for custom upstreams',
   const realFetch = globalThis.fetch;
   const realNow = Date.now;
   const query = buildQuery(0x2a2a);
-  const first = makeNode('https://custom-race.test/first');
-  const second = makeNode('https://custom-race.test/second');
+  const first = dns.createResolverNode('https://custom-race.test/first');
+  const second = dns.createResolverNode('https://custom-race.test/second');
   Date.now = () => 1_000;
   globalThis.fetch = async (url) => {
     const firstConfigured = String(url).endsWith('/first');
@@ -1428,7 +1511,7 @@ test('parallel races track repeated resolver object references as separate attem
   const realFetch = globalThis.fetch;
   const realNow = Date.now;
   const query = buildQuery(0x2b2b);
-  const repeatedNode = makeNode('https://custom-race.test/repeated');
+  const repeatedNode = dns.createResolverNode('https://custom-race.test/repeated');
   let calls = 0;
   let completed = 0;
   Date.now = () => 1_000;

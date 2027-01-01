@@ -1,12 +1,17 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import worker, { __internals as dns } from './Worker.js';
-import { buildQuery as query, localKey, edgeKey } from './test-helpers.mjs';
-const PKG_VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
+import { buildQuery as query, localKey, edgeKey, aRecord, soaRecord, rrsigRData, nsec3RData, readAuthorityRecords, rr, compressedOwner } from './test-helpers.mjs';
+const PKG = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
+const PKG_VERSION = PKG.version;
 // package-lock.json repeats the version at the top level and on its root package entry; a release must bump both.
 const LOCK = JSON.parse(readFileSync(new URL('./package-lock.json', import.meta.url), 'utf8'));
 assert.equal(LOCK.version, PKG_VERSION, 'package-lock.json top-level version must match package.json');
 assert.equal(LOCK.packages[''].version, PKG_VERSION, 'package-lock.json root package version must match package.json');
+assert.equal(LOCK.packages[''].engines?.node, PKG.engines?.node, 'package-lock.json root Node.js engine must match package.json');
+assert.equal(LOCK.packages['node_modules/wrangler']?.engines?.node, PKG.engines?.node, 'package.json Node.js engine must meet the locked Wrangler requirement');
+// package.json pins ws through an override so the dev-only Wrangler toolchain resolves a patched release; the lock must agree.
+assert.equal(LOCK.packages['node_modules/ws']?.version, PKG.overrides?.ws, 'the locked ws version must match its package.json override');
 // A valid query padded to an exact size with an EDNS OPT record (RFC 7830 padding option).
 function paddedQuery(id, name, total) {
   const base = [...query(id, name)];
@@ -20,15 +25,39 @@ function paddedQuery(id, name, total) {
     ...new Array(padLen).fill(0)
   ]);
 }
+function nodataAnswerFor(q, soaTTL = 60, minimum = 30) {
+  const questionEnd = dns.skipDNSName(q, 12) + 4;
+  const b = [...q.slice(0, questionEnd)];
+  b[2] = 0x81; b[3] = 0x80; // QR + RD + RA, NOERROR with no answer records.
+  b[6] = 0; b[7] = 0;
+  b[8] = 0; b[9] = 1; // one SOA in the authority section
+  return Uint8Array.from([...b, ...soaRecord(soaTTL, minimum), ...q.slice(questionEnd)]);
+}
+function dnssecNodataAnswerFor(q) {
+  const questionEnd = dns.skipDNSName(q, 12) + 4;
+  const b = [...q.slice(0, questionEnd)];
+  b[2] = 0x81; b[3] = 0x80; // QR + RD + RA, NOERROR with no answer records.
+  b[6] = 0; b[7] = 0;
+  const nsecRdata = [0x02, 0x6e, 0x73, 0x00, 0x00, 0x01, 0x40];
+  const authority = [
+    soaRecord(900, 86_400),
+    rr(compressedOwner(), 47, nsecRdata, 120),
+    rr(compressedOwner(), 50, nsec3RData(), 180),
+    rr(compressedOwner(), 46, rrsigRData(6, 86_400), 86_400),
+    rr(compressedOwner(), 46, rrsigRData(47, 86_400), 86_400),
+    rr(compressedOwner(), 46, rrsigRData(50, 86_400), 60)
+  ];
+  b[8] = (authority.length >> 8) & 0xff;
+  b[9] = authority.length & 0xff;
+  return Uint8Array.from([...b, ...authority.flat(), ...q.slice(questionEnd)]);
+}
 function answerFor(q, ip='1.2.3.4', ttl=60, rcode=0) {
   // Queries may carry OPT in the additional section. A response must place its answer
   // records before that section, rather than blindly appending them after the query bytes.
   const questionEnd = dns.skipDNSName(q, 12) + 4;
   const b = [...q.slice(0, questionEnd)];
   b[2]=0x81; b[3]=rcode;
-  const answers = rcode === 0
-    ? [0xc0,0x0c,0,1,0,1,(ttl>>>24)&255,(ttl>>>16)&255,(ttl>>>8)&255,ttl&255,0,4,...ip.split('.').map(Number)]
-    : [];
+  const answers = rcode === 0 ? aRecord(ip, ttl) : [];
   b[6] = 0;
   b[7] = answers.length ? 1 : 0;
   return Uint8Array.from([...b, ...answers, ...q.slice(questionEnd)]);
@@ -79,7 +108,11 @@ globalThis.fetch = async (_url, opts={}) => {
       {status:200, headers:{'content-type':'application/dns-message'}}
     );
   }
-  const response = answerFor(body, '1.2.3.4', upstreamTTL, mode === 'servfail' ? 2 : 0);
+  const response = mode === 'nodata'
+    ? nodataAnswerFor(body, 60, 30)
+    : mode === 'dnssec-nodata'
+      ? dnssecNodataAnswerFor(body)
+      : answerFor(body, '1.2.3.4', upstreamTTL, mode === 'servfail' ? 2 : 0);
   return new Response(response, {status:200, headers:{'content-type':'application/dns-message'}});
 };
 const rateOK = { DNS_RATE_LIMITER: { limit: async()=>({success:true}) } };
@@ -129,6 +162,160 @@ const b64=Buffer.from(query(0x9abc,'example.com')).toString('base64url');
 r = await worker.fetch(req('/dns-query?dns='+b64,{method:'GET',headers:{'CF-Connecting-IP':'6'}}), rateOK); assert.equal(r.status,200); assert.equal(r.headers.get('x-cache'),'L1-HIT');
 out=new Uint8Array(await r.arrayBuffer()); assert.equal((out[0]<<8)|out[1],0x9abc);
 assert.ok(cacheStore.size >= 1);
+// RFC 2308 negative responses must advertise min(SOA RR TTL, SOA.MINIMUM) on the wire.
+{
+  const realNow = Date.now;
+  const realFetch = globalThis.fetch;
+  const baseNow = realNow();
+  let advanced = false;
+  Date.now = () => baseNow + (advanced ? 5_500 : 0);
+  globalThis.fetch = async (...args) => {
+    advanced = true;
+    return realFetch(...args);
+  };
+  try {
+    mode = 'nodata'; upstreamCalls = 0;
+    dns.clearLocalCache(); cacheStore.clear();
+    const negativeQuery = query(0x5680, 'negative-ttl.example');
+    const negativeCtx = { jobs: [], waitUntil(p) { this.jobs.push(p); } };
+    const miss = await worker.fetch(req('/dns-query', {
+      method: 'POST',
+      headers: { 'CF-Connecting-IP': 'negative-ttl-miss', 'content-type': 'application/dns-message' },
+      body: negativeQuery
+    }), rateOK, negativeCtx);
+    await Promise.all(negativeCtx.jobs);
+    assert.equal(miss.status, 200);
+    const missBytes = new Uint8Array(await miss.arrayBuffer());
+    const questionEnd = dns.skipDNSName(missBytes, 12) + 4;
+    const missSOA = dns.readResourceRecord(missBytes, questionEnd);
+    assert.equal(missSOA.type, 6);
+    assert.equal(missSOA.ttl, 24,
+      'MISS must clamp SOA TTL 60 to MINIMUM 30, then age 5.5 seconds');
+    assert.equal(cacheStore.size, 1, 'the SOA-backed NODATA response should be eligible for L2');
+
+    dns.clearLocalCache();
+    const replay = await worker.fetch(req('/dns-query', {
+      method: 'POST',
+      headers: { 'CF-Connecting-IP': 'negative-ttl-l2', 'content-type': 'application/dns-message' },
+      body: query(0x5681, 'negative-ttl.example')
+    }), rateOK);
+    assert.equal(replay.headers.get('x-cache'), 'L2-HIT');
+    const replayBytes = new Uint8Array(await replay.arrayBuffer());
+    const replaySOA = dns.readResourceRecord(replayBytes, dns.skipDNSName(replayBytes, 12) + 4);
+    assert.equal(replaySOA.ttl, 24,
+      'L2 replay must preserve the SOA negative TTL cap and original response age');
+  } finally {
+    Date.now = realNow;
+    globalThis.fetch = realFetch;
+    mode = 'ok';
+    dns.clearLocalCache(); cacheStore.clear();
+  }
+}
+// RFC 9077 caps negative NSEC/NSEC3 proof TTLs to min(SOA TTL, SOA.MINIMUM).
+// RFC 4034 requires each covering RRSIG TTL to match the covered RRset.
+{
+  const realNow = Date.now;
+  const realFetch = globalThis.fetch;
+  const baseNow = realNow();
+  let advanced = false;
+  Date.now = () => baseNow + (advanced ? 5_500 : 0);
+  globalThis.fetch = async (...args) => {
+    advanced = true;
+    return realFetch(...args);
+  };
+  try {
+    mode = 'dnssec-nodata'; upstreamCalls = 0;
+    dns.clearLocalCache(); cacheStore.clear();
+    const proofQuery = query(0x5682, 'dnssec-negative-ttl.example');
+    const proofCtx = { jobs: [], waitUntil(p) { this.jobs.push(p); } };
+    const miss = await worker.fetch(req('/dns-query', {
+      method: 'POST',
+      headers: { 'CF-Connecting-IP': 'dnssec-negative-miss', 'content-type': 'application/dns-message' },
+      body: proofQuery
+    }), rateOK, proofCtx);
+    await Promise.all(proofCtx.jobs);
+    assert.equal(miss.status, 200);
+    const readAuthority = async (response) => readAuthorityRecords(new Uint8Array(await response.arrayBuffer()));
+    const expected = [
+      { type: 6, ttl: 894 },
+      { type: 47, ttl: 114 },
+      { type: 50, ttl: 54 },
+      { type: 46, ttl: 894 },
+      { type: 46, ttl: 114 },
+      { type: 46, ttl: 54 }
+    ];
+    assert.deepEqual(await readAuthority(miss), expected,
+      'MISS must cap negative proofs, match each covering RRSIG to its RRset, and age by 5.5 seconds');
+    assert.equal(cacheStore.size, 1, 'DNSSEC-backed NODATA should remain eligible for L2');
+
+    dns.clearLocalCache();
+    const replay = await worker.fetch(req('/dns-query', {
+      method: 'POST',
+      headers: { 'CF-Connecting-IP': 'dnssec-negative-l2', 'content-type': 'application/dns-message' },
+      body: query(0x5683, 'dnssec-negative-ttl.example')
+    }), rateOK);
+    assert.equal(replay.headers.get('x-cache'), 'L2-HIT');
+    assert.deepEqual(await readAuthority(replay), expected,
+      'L2 replay must preserve per-RRset proof/signature TTL equality and the original age');
+  } finally {
+    Date.now = realNow;
+    globalThis.fetch = realFetch;
+    mode = 'ok';
+    dns.clearLocalCache(); cacheStore.clear();
+  }
+}
+// L2 Cache-Control counts down from the upstream-race start, including fractional seconds.
+{
+  const realNow = Date.now;
+  const realFetch = globalThis.fetch;
+  const baseNow = realNow();
+  let clockOffset = 0;
+  let advanced = false;
+  Date.now = () => baseNow + clockOffset;
+  try {
+    for (const [elapsedMs, expectedMaxAge, suffix] of [
+      [5_000, 55, 'whole'],
+      [5_500, 54, 'fractional']
+    ]) {
+      clockOffset = 0;
+      advanced = false;
+      globalThis.fetch = async (...args) => {
+        if (!advanced) {
+          advanced = true;
+          clockOffset = elapsedMs;
+        }
+        return realFetch(...args);
+      };
+      mode='ok'; upstreamTTL=60; upstreamCalls=0;
+      dns.clearLocalCache(); cacheStore.clear();
+      const ttlCtx={jobs:[],waitUntil(p){this.jobs.push(p)}};
+      const ttlQuery=query(0x1235,`aged-l2-${suffix}.example`);
+      const ttlResponse=await worker.fetch(req('/dns-query',{method:'POST',headers:{'CF-Connecting-IP':`aged-l2-${suffix}`,'content-type':'application/dns-message'},body:ttlQuery}),rateOK,ttlCtx);
+      await Promise.all(ttlCtx.jobs);
+      assert.equal(ttlResponse.status,200);
+      const missBytes=new Uint8Array(await ttlResponse.arrayBuffer());
+      const missAnswerStart=dns.skipDNSName(missBytes,12)+4;
+      assert.equal(new DataView(missBytes.buffer,missBytes.byteOffset,missBytes.byteLength).getUint32(missAnswerStart+6),expectedMaxAge,
+        'the initial MISS response must advertise only the exact whole seconds remaining');
+      assert.equal(cacheStore.size,1);
+      const storedL2=[...cacheStore.values()][0];
+      assert.equal(storedL2.headers.get('cache-control'),`public, s-maxage=${expectedMaxAge}`);
+      assert.equal(storedL2.headers.get('x-doh-ttl'),'60','metadata must retain the original DNS TTL');
+      dns.clearLocalCache();
+      const l2Query=query(0x1236,`aged-l2-${suffix}.example`);
+      const l2Response=await worker.fetch(req('/dns-query',{method:'POST',headers:{'CF-Connecting-IP':`aged-l2-${suffix}-replay`,'content-type':'application/dns-message'},body:l2Query}),rateOK);
+      assert.equal(l2Response.headers.get('x-cache'),'L2-HIT','clearing L1 must exercise the L2 aging path');
+      const l2Bytes=new Uint8Array(await l2Response.arrayBuffer());
+      const l2AnswerStart=dns.skipDNSName(l2Bytes,12)+4;
+      assert.equal(new DataView(l2Bytes.buffer,l2Bytes.byteOffset,l2Bytes.byteLength).getUint32(l2AnswerStart+6),expectedMaxAge,
+        'L2 replay must advertise the same exact remaining TTL as the MISS response');
+    }
+  } finally {
+    Date.now = realNow;
+    globalThis.fetch = realFetch;
+    dns.clearLocalCache(); cacheStore.clear();
+  }
+}
 const limiterIP='rate-test';
 let saw429=false;
 for(let i=0;i<101;i++) {
@@ -601,7 +788,7 @@ dns.clearLocalCache(); cacheStore.clear();
 }
 
 // Both the first MISS response and subsequent cache hits age DNS TTLs from the upstream-race start.
-// Simulate a 1.5-second resolution so the first response must lose one whole TTL second.
+// Simulate a 1.5-second resolution; the exact remaining TTL is 58.5 s, rounded down to 58.
 {
   dns.clearLocalCache(); cacheStore.clear(); upstreamCalls=0; upstreamTTL=60; mode='ok';
   const ttlQ=query(0x779c,'ttl-from-race-start.example');
@@ -618,15 +805,31 @@ dns.clearLocalCache(); cacheStore.clear();
   const sentAt=fakeNow;
   try {
     r=await worker.fetch(req('/dns-query',{method:'POST',headers:{'CF-Connecting-IP':'ttl-origin','content-type':'application/dns-message'},body:ttlQ}),rateOK);
+    assert.equal(r.status,200);
+    out=new Uint8Array(await r.arrayBuffer());
+    const answerStart=dns.skipDNSName(out,12)+4;
+    const firstAnswerTTL=new DataView(out.buffer,out.byteOffset,out.byteLength).getUint32(answerStart+6);
+    assert.equal(firstAnswerTTL,58,'the initial MISS response must round the 58.5 seconds remaining down');
+    globalThis.fetch=delayedUpstream;
+    const l1Query=query(0x779e,'ttl-from-race-start.example');
+    const l1Response=await worker.fetch(req('/dns-query',{method:'POST',headers:{'CF-Connecting-IP':'ttl-l1-replay','content-type':'application/dns-message'},body:l1Query}),rateOK);
+    assert.equal(l1Response.headers.get('x-cache'),'L1-HIT');
+    const l1Bytes=new Uint8Array(await l1Response.arrayBuffer());
+    const l1AnswerStart=dns.skipDNSName(l1Bytes,12)+4;
+    assert.equal(new DataView(l1Bytes.buffer,l1Bytes.byteOffset,l1Bytes.byteLength).getUint32(l1AnswerStart+6),58,
+      'L1 replay must retain the exact millisecond age');
+    fakeNow=sentAt+59_500;
+    const nearExpiryQuery=query(0x779f,'ttl-from-race-start.example');
+    const nearExpiryResponse=await worker.fetch(req('/dns-query',{method:'POST',headers:{'CF-Connecting-IP':'ttl-l1-near-expiry','content-type':'application/dns-message'},body:nearExpiryQuery}),rateOK);
+    assert.equal(nearExpiryResponse.headers.get('x-cache'),'L1-HIT','L1 remains live until its exact expiry');
+    const nearExpiryBytes=new Uint8Array(await nearExpiryResponse.arrayBuffer());
+    const nearExpiryAnswerStart=dns.skipDNSName(nearExpiryBytes,12)+4;
+    assert.equal(new DataView(nearExpiryBytes.buffer,nearExpiryBytes.byteOffset,nearExpiryBytes.byteLength).getUint32(nearExpiryAnswerStart+6),0,
+      'less than one second before true expiry, L1 must not advertise a one-second TTL');
   } finally {
     globalThis.fetch=delayedUpstream;
     Date.now=realDateNow;
   }
-  assert.equal(r.status,200);
-  out=new Uint8Array(await r.arrayBuffer());
-  const answerStart=dns.skipDNSName(out,12)+4;
-  const firstAnswerTTL=new DataView(out.buffer,out.byteOffset,out.byteLength).getUint32(answerStart+6);
-  assert.equal(firstAnswerTTL,59,'the initial MISS response must decrement TTL by elapsed race time');
   const ttlEntry=dns.APP_STATE.cache.get(localKey(ttlQ));
   assert.ok(ttlEntry,'the answer must be cached in L1');
   const overrunMs=ttlEntry.expiresAt-sentAt-60_000;
@@ -708,6 +911,10 @@ dns.clearLocalCache(); cacheStore.clear();
   // The language control is a disclosure button, not a menu, so it must not announce aria-haspopup.
   assert.doesNotMatch(html, /aria-haspopup/, 'aria-haspopup would promise menu keyboard behaviour that is not implemented');
   assert.match(html, /id="langToggle"[^>]*aria-controls="langMenu"/, 'the language toggle must name the list it controls');
-  assert.match(uiScript, /ArrowRight|ArrowLeft|'Home'|'End'/, 'the tabs must implement the arrow, Home and End keys');
+  const tabKeyDispatch = inlineScript.match(/const nextTabIndex = \(key, index\) => \{([\s\S]*?)\n\};/);
+  assert.ok(tabKeyDispatch, 'the tab navigation key dispatcher must exist');
+  for (const key of ['ArrowRight', 'ArrowLeft', 'Home', 'End']) {
+    assert.ok(tabKeyDispatch[1].includes(`'${key}'`), `the tab navigation key dispatcher must handle ${key}`);
+  }
 }
 console.log('INTEGRATION TESTS: PASS');

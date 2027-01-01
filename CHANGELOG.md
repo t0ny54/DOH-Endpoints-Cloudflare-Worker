@@ -1,37 +1,36 @@
 # Changelog
 
-## 0.5.1 — maintenance review (28 December 2026)
+## 0.5.1 — review and cleanup pass (1 January 2027)
 
-The version stays at `0.5.1`. This is the only entry kept in this file.
+The version stays at `0.5.1`. This log contains only the latest release and its current modification/review record.
 
-### Removed
+### Changed
 
-- **Dashboard `lang-fa` body class.** The class and its `body.lang-fa{direction:rtl}` rule duplicated what `<html dir>` already does. The body inherits the direction from `<html dir>`, which the language switch sets, so the class had no effect. Confirmed in Chromium: the Persian body computes `direction: rtl` with the class removed.
+- **Optimization: GET `dns` parameter decoding is about 2x faster.** `decodeBase64Url()` decodes with a 64-entry lookup table in one pass, instead of calling `atob()` and then building the bytes one character at a time. The checks are unchanged and run in the same order: the character set, the canonical unused-pad-bit rule, and the 5,462-character limit. The supplied benchmark measured on Node.js v22.24.0 reported about 366 ns to 200 ns for a 40-byte query and about 26.8 µs to 18.5 µs for a 4 KiB message.
+- **Duplicate NSEC3 test builder removed.** The identical NSEC3 RDATA literal that `test.mjs` and `integration.mjs` each wrote by hand now lives once in `test-helpers.mjs` as `nsec3RData()`.
+- **Integration regression check hardened.** The default integration suite extracts the dashboard's actual `nextTabIndex` dispatcher and independently requires `ArrowRight`, `ArrowLeft`, `Home` and `End`. The previous broad alternation could pass when only one of the four keys was present.
+- **README** now describes the exact source-level assertion and distinguishes it from real keyboard navigation in the optional Playwright suite.
 
-### Fixed
+### Review findings
 
-- **Stale copy confirmation after a language switch.** If the language changed during the two-second "link captured" confirmation, the button switched to the new language while the screen-reader live region (`role="status"`) kept the previous language's text. Changing language now cancels the pending confirmation and clears the live region, so both always agree.
-
-### Tests
-
-- `dashboard-browser.mjs` now asserts that the body's computed direction follows `<html dir>` for each language, and that a language switch clears the copy confirmation in both the button and the live region. The live-region assertion fails on the previous `Worker.js` and passes on this one.
-
-### Review findings with no change made
-
-- **Dead or redundant code:** only the `lang-fa` class above. Every top-level declaration, `CONFIG` key, `__internals` export and CSS class selector is referenced. No import is unused.
-- **Bugs:** no other functional defect was found in DNS parsing and validation, the cache layers, the parallel race, TTL ageing, the rate limiter, HTTP routing or the dashboard script. A fuzz run of 240,000 parser and validator calls on mutated and truncated packets raised no exception.
-- **Conflicts:** the version agrees in `package.json`, both `package-lock.json` version fields, `Worker.js` and the README. The README, comments and tests agree with the code.
-- **Optimization:** no change with a clear and safe benefit was identified. The cache-hit path copies a buffer only where the transaction ID or TTLs must change. Full revalidation of L2 entries is deliberate, because cache contents are not trusted.
+- **Scope:** re-read the complete 13-file base project and all three files in the supplied audit patch. The patch changes only `integration.mjs`, `README.md` and `CHANGELOG.md`; there are no added or deleted project paths.
+- **Dead/redundant code:** no additional dead production declarations, unused shared test helpers or safely removable test code were confirmed. Test-only internals and shared packet builders are used by the test suites.
+- **Conflicts:** no version mismatch or dependency declaration conflict was found. `package.json`, both lockfile version fields, `Worker.js`, README and this changelog consistently identify version `0.5.1`; Wrangler `4.177.0` and the `ws` `8.23.4` override match the lockfile.
+- **Production bugs:** no new Worker runtime defect was established. DNS parsing, cache bounds/aging, resolver cancellation/racing, request coalescing, rate limiting and dashboard safeguards were retained because they enforce correctness or resource limits.
+- **Further optimization:** no additional safe production-code optimization was justified. No speculative code was removed or changed.
+- **This re-audit:** no further Worker or test implementation change was warranted beyond the existing integration assertion. README and this latest-release log were refreshed to record the precise check and current verification.
 
 ### Verification
 
-Run on Node.js v22.24.0. The browser check ran in Chromium with Playwright 1.63.0.
+Run with Node.js v22.16.0 and npm 10.9.2. The README documents Node.js v22.0.0 as the test-level minimum; `package.json` declares Node.js v22.19.0 or newer for the full package/Wrangler toolchain.
 
+- `npm test`: all 98 unit tests passed; `integration.mjs` passed.
 - `node --check` passed for all six JavaScript modules.
-- `node --test test.mjs`: 92 of 92 passed.
-- `node integration.mjs`: passed.
-- `dashboard-browser.mjs`: passed on the modified code, and fails on the previous `Worker.js`.
+- `npm ls --all --package-lock-only` passed. The parsed npm v3 lockfile contains 102 package entries; the tree reports only expected unmet optional peers.
+- App/package version remains `0.5.1`; no version bump was made.
 
-Not verified: `npm run test:wrangler` (Wrangler is not installed and the npm registry is unreachable from this environment), `npm audit`, a live `wrangler deploy`, and the external Cloudflare and IANA statements quoted in the README.
+Not run: `npm run test:wrangler` (the project-local Wrangler binary is absent), `npm run test:dashboard` (Playwright and its matching Chromium build are absent), a live deployment, and `npm audit`. No dependencies were installed or changed.
 
-Files changed: `Worker.js`, `dashboard-browser.mjs`, `README.md`, `CHANGELOG.md`.
+### Files changed relative to the supplied base archive
+
+`integration.mjs`, `README.md`, `CHANGELOG.md`.

@@ -53,17 +53,20 @@ const DOH_UPSTREAMS = [
   'https://dns-pi.vercel.app/api/doh/dns-query',
   'https://dns.mydoh.workers.dev/dns-query'
 ];
-const RESOLVER_NODES = DOH_UPSTREAMS.map((url) => ({
-  url,
-  score: CONFIG.SCORE_START,
-  ok: 0,
-  fail: 0,
-  timeout: 0,
-  lastLatencyMs: null,
-  ewmaLatencyMs: null,
-  lastError: null,
-  lastErrorKind: null
-}));
+function createResolverNode(url) {
+  return {
+    url,
+    score: CONFIG.SCORE_START,
+    ok: 0,
+    fail: 0,
+    timeout: 0,
+    lastLatencyMs: null,
+    ewmaLatencyMs: null,
+    lastError: null,
+    lastErrorKind: null
+  };
+}
+const RESOLVER_NODES = DOH_UPSTREAMS.map(createResolverNode);
 const APP_STATE = {
   cache: new Map(),
   cacheBytes: 0,
@@ -138,7 +141,7 @@ async function handleDNS(req, url, ctx) {
   const edgeHit = await getEdgeCache(edgeKey, id, url.origin, payload);
   if (edgeHit) {
     const promotedTTL = cappedTTL(
-      edgeHit.ttlSeconds - edgeHit.ageSeconds,
+      remainingTTLSeconds(edgeHit.ttlSeconds, edgeHit.ageMs),
       CONFIG.LOCAL_CACHE_MAX_TTL_SECONDS
     );
     setCache(
@@ -175,7 +178,7 @@ async function handleDNS(req, url, ctx) {
     const result = await resolveWithParallelRace(RESOLVER_NODES, payload, id);
     // relay() already computed the cache TTL during its single-pass analysis.
     const ttlSeconds = result.cacheTTL;
-    if (ttlSeconds > 0 && ageSecondsSince(storedAt) < ttlSeconds) {
+    if (ttlSeconds > 0 && ageMillisecondsSince(storedAt) < ttlSeconds * 1000) {
       // The buffer is private to this job (fresh from relay()), so zero the ID in place.
       new Uint8Array(result.body).fill(0, 0, 2);
       const localTTL = cappedTTL(ttlSeconds, CONFIG.LOCAL_CACHE_MAX_TTL_SECONDS);
@@ -209,7 +212,7 @@ async function handleDNS(req, url, ctx) {
     const responseBody = patchDNSResponseForAge(
       result.body,
       id,
-      ageSecondsSince(result.storedAt),
+      ageMillisecondsSince(result.storedAt),
       payload
     );
     return dnsResponse(responseBody, winnerHeaders(result, {
@@ -225,7 +228,11 @@ async function handleDNS(req, url, ctx) {
 }
 function serveLocal(key, id, queryBytes) {
   const hit = getCache(key);
-  if (hit) return l1HitResponse(hit, id, queryBytes);
+  if (hit) return replayCachedResponse(hit, id, queryBytes, {
+    'x-cache': 'L1-HIT',
+    'x-edge-cache': 'SKIP',
+    'x-upstreams': '0'
+  });
   const job = APP_STATE.inflight.get(key);
   return job ? joinInflight(job, id, queryBytes) : null;
 }
@@ -235,22 +242,26 @@ function winnerHeaders(result, headers) {
   if (result.degraded) headers['x-dns-degraded'] = '1';
   return headers;
 }
-// Whole seconds since storedAt. A backwards clock step gives 0, never a negative age.
-function ageSecondsSince(storedAt) {
-  return Math.max(0, Math.floor((Date.now() - storedAt) / 1000));
+// Exact elapsed milliseconds since storedAt. A backwards clock step gives 0, never a negative age.
+function ageMillisecondsSince(storedAt) {
+  return Math.max(0, Date.now() - storedAt);
 }
-function l1HitResponse(hit, id, queryBytes) {
-  const ageSeconds = ageSecondsSince(hit.storedAt);
-  return dnsResponse(patchDNSResponseForAge(hit.body, id, ageSeconds, queryBytes), {
-    'x-cache': 'L1-HIT',
-    'x-edge-cache': 'SKIP',
-    'x-upstreams': '0'
-  });
+function remainingTTLSeconds(ttlSeconds, ageMs) {
+  return Math.max(0, Math.floor((ttlSeconds * 1000 - Math.max(0, ageMs)) / 1000));
+}
+// Serves a stored answer (an L1 entry or an in-flight result) with this client's ID and question case.
+function replayCachedResponse(entry, id, queryBytes, headers) {
+  const ageMs = ageMillisecondsSince(entry.storedAt);
+  return dnsResponse(patchDNSResponseForAge(entry.body, id, ageMs, queryBytes), headers);
 }
 async function joinInflight(job, id, queryBytes) {
   try {
     const shared = await job;
-    return coalescedDNSResponse(shared, id, queryBytes);
+    return replayCachedResponse(shared, id, queryBytes, winnerHeaders(shared, {
+      'x-cache': 'COALESCED',
+      'x-edge-cache': 'SKIP',
+      'x-upstreams': '0'
+    }));
   } catch (err) {
     return upstreamFailureResponse(err);
   }
@@ -260,15 +271,6 @@ function upstreamFailureResponse(err) {
     ...NO_STORE,
     'x-upstreams': String(err?.attempts ?? RESOLVER_NODES.length)
   });
-}
-function coalescedDNSResponse(shared, id, queryBytes) {
-  const ageSeconds = ageSecondsSince(shared.storedAt);
-  const responseBody = patchDNSResponseForAge(shared.body, id, ageSeconds, queryBytes);
-  return dnsResponse(responseBody, winnerHeaders(shared, {
-    'x-cache': 'COALESCED',
-    'x-edge-cache': 'SKIP',
-    'x-upstreams': '0'
-  }));
 }
 // Returns a 405 response for any method outside `allowed`, or null when the method is accepted.
 function validateMethod(method, allowed) {
@@ -368,8 +370,15 @@ async function readCappedBody(source, maxBytes, makeTooLarge, signal = null) {
   }
   return out;
 }
+// Reverse lookup for BASE64URL_ALPHABET: ASCII code to 6-bit value, or -1 for any other code.
+const BASE64URL_VALUES = (() => {
+  const table = new Int8Array(128).fill(-1);
+  for (let i = 0; i < BASE64URL_ALPHABET.length; i++) table[BASE64URL_ALPHABET.charCodeAt(i)] = i;
+  return table;
+})();
 // Callers cap the input at CONFIG.MAX_GET_DNS_CHARS first, which bounds the decoded length at
-// MAX_DNS_MESSAGE_BYTES, so no separate size check is needed here.
+// MAX_DNS_MESSAGE_BYTES, so no separate size check is needed here. The input is already known to
+// match BASE64URL_RE, so every character maps to a 6-bit value.
 function decodeBase64Url(input) {
   if (typeof input !== 'string' || !BASE64URL_RE.test(input)) {
     throw invalidBase64urlQuery();
@@ -377,8 +386,9 @@ function decodeBase64Url(input) {
   // Unpadded Base64URL still has canonical pad-bit requirements: with two trailing
   // characters the final sextet's low four bits must be zero; with three, its low two.
   // Reject aliases rather than accepting several URL strings for the same DNS packet.
-  const remainder = input.length & 3;
-  const lastValue = BASE64URL_ALPHABET.indexOf(input[input.length - 1]);
+  const length = input.length;
+  const remainder = length & 3;
+  const lastValue = BASE64URL_VALUES[input.charCodeAt(length - 1)];
   if (
     remainder === 1
     || (remainder === 2 && (lastValue & 0x0f) !== 0)
@@ -386,18 +396,28 @@ function decodeBase64Url(input) {
   ) {
     throw invalidBase64urlQuery();
   }
-  let normalized = input.replace(/-/g, '+').replace(/_/g, '/');
-  normalized += '='.repeat((4 - (normalized.length % 4)) % 4);
-  let binary;
-  try {
-    // atob() rejects malformed padding and characters; its result is a binary string whose char codes are the byte values.
-    binary = atob(normalized);
-  } catch (_) {
-    throw invalidBase64urlQuery();
+  // Four characters make three bytes; a trailing pair makes one byte and a trailing triple makes two.
+  const full = length - remainder;
+  const bytes = new Uint8Array((full / 4) * 3 + (remainder === 0 ? 0 : remainder - 1));
+  let o = 0;
+  for (let i = 0; i < full; i += 4) {
+    const a = BASE64URL_VALUES[input.charCodeAt(i)];
+    const b = BASE64URL_VALUES[input.charCodeAt(i + 1)];
+    const c = BASE64URL_VALUES[input.charCodeAt(i + 2)];
+    const d = BASE64URL_VALUES[input.charCodeAt(i + 3)];
+    bytes[o++] = (a << 2) | (b >> 4);
+    bytes[o++] = ((b & 0x0f) << 4) | (c >> 2);
+    bytes[o++] = ((c & 0x03) << 6) | d;
   }
-  // An indexed copy is about 11x faster than Uint8Array.from(string, callback) for a 4 KiB message.
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  if (remainder >= 2) {
+    const a = BASE64URL_VALUES[input.charCodeAt(full)];
+    const b = BASE64URL_VALUES[input.charCodeAt(full + 1)];
+    bytes[o++] = (a << 2) | (b >> 4);
+    if (remainder === 3) {
+      const c = BASE64URL_VALUES[input.charCodeAt(full + 2)];
+      bytes[o++] = ((b & 0x0f) << 4) | (c >> 2);
+    }
+  }
   return bytes;
 }
 function parseDNSQuestion(bytes) {
@@ -463,7 +483,7 @@ async function resolveWithParallelRace(nodes, packet, expectedID) {
   const startAttempt = (node, index) => {
     const controller = new AbortController();
     controllers.set(index, controller);
-    const promise = relay(node, packet, expectedID, controller.signal)
+    const promise = relay(node, packet, expectedID, controller)
       .then((value) => ({ ok: true, node, index, value }))
       .catch((error) => ({ ok: false, node, index, error }));
     active.set(index, promise);
@@ -541,11 +561,13 @@ function isBetterDegraded(
 function abortAttempts(controllers, active) {
   for (const index of active.keys()) controllers.get(index)?.abort('winner-selected');
 }
-async function relay(node, packet, expectedID, signal) {
+async function relay(node, packet, expectedID, attemptController = null) {
   const started = Date.now();
-  const timeoutController = new AbortController();
-  const timeout = setTimeout(() => timeoutController.abort('timeout'), CONFIG.UPSTREAM_TIMEOUT_MS);
-  const combinedSignal = combineSignals(signal, timeoutController.signal);
+  // Standalone callers (the unit tests) pass null and get a private controller. The race always
+  // passes one, so the deadline and a winner's abort share a single signal without AbortSignal.any().
+  const controller = attemptController ?? new AbortController();
+  const timeout = setTimeout(() => controller.abort('timeout'), CONFIG.UPSTREAM_TIMEOUT_MS);
+  const signal = controller.signal;
   try {
     const res = await fetch(node.url, {
       method: 'POST',
@@ -554,7 +576,7 @@ async function relay(node, packet, expectedID, signal) {
         'content-type': DNS_MEDIA_TYPE
       },
       body: packet,
-      signal: combinedSignal
+      signal
     });
     if (!res.ok) {
       discardBody(res);
@@ -576,7 +598,7 @@ async function relay(node, packet, expectedID, signal) {
       res,
       CONFIG.MAX_UPSTREAM_DNS_MESSAGE_BYTES,
       upstreamResponseTooLarge,
-      combinedSignal
+      signal
     );
     const body = bodyBytes.buffer;
     const validation = validateDNSResponse(body, expectedID, packet);
@@ -602,9 +624,9 @@ async function relay(node, packet, expectedID, signal) {
       cacheTTL: validation.cacheTTL
     };
   } catch (err) {
-    const timeoutAbort = timeoutController.signal.aborted;
-    if (signal?.aborted && signal.reason === 'winner-selected') throw err;
-    if (timeoutAbort) {
+    // A losing attempt is cancelled by the race. It is not an upstream fault, so it is not scored.
+    if (signal.aborted && signal.reason === 'winner-selected') throw err;
+    if (signal.aborted && signal.reason === 'timeout') {
       node.timeout += 1;
       penalize(node, CONFIG.SCORE_TIMEOUT_DELTA, 'timeout', false);
     } else {
@@ -829,11 +851,6 @@ function questionMatchesQuery(responseBytes, responseNameEnd, queryBytes) {
     if (responseBytes[responseNameEnd + i] !== queryBytes[queryNameEnd + i]) return false;
   }
   return true;
-}
-// AbortSignal.any is native in Workers and in Node >= 20.3; this project requires Node >= 22 (see package.json engines).
-function combineSignals(signal, timeoutSignal) {
-  if (!signal) return timeoutSignal;
-  return AbortSignal.any([signal, timeoutSignal]);
 }
 function reward(node, latencyMs) {
   node.ok += 1;
@@ -1470,39 +1487,174 @@ function restoreQuestionCase(target, query) {
     offset += 1 + len;
   }
 }
+// Returns an expanded, ASCII-case-folded wire name for use in DNS RRset identity keys.
+// The packet has already passed compression validation, but this local walk remains bounded.
+// Bytes go into one reusable buffer that is turned into a string once per name, rather than one
+// string concatenation per byte: the walk runs for every authority record on each cache hit.
+const CANON_NAME_SCRATCH = new Uint8Array(256);
+function canonicalDNSNameKey(bytes, offset) {
+  let pos = offset;
+  let jumps = 0;
+  let expandedLength = 1;
+  let n = 0;
+  while (pos < bytes.length) {
+    const len = bytes[pos];
+    if (len === 0) {
+      CANON_NAME_SCRATCH[n++] = 0;
+      return String.fromCharCode.apply(null, CANON_NAME_SCRATCH.subarray(0, n));
+    }
+    if ((len & 0xc0) === 0xc0) {
+      if (pos + 1 >= bytes.length) return null;
+      const pointer = ((len & 0x3f) << 8) | bytes[pos + 1];
+      if (pointer >= pos || ++jumps > 127) return null;
+      pos = pointer;
+      continue;
+    }
+    if ((len & 0xc0) !== 0 || pos + 1 + len > bytes.length) return null;
+    if (expandedLength + len + 1 > 255) return null;
+    CANON_NAME_SCRATCH[n++] = len;
+    for (let i = pos + 1; i <= pos + len; i++) {
+      const value = bytes[i];
+      CANON_NAME_SCRATCH[n++] = value >= 65 && value <= 90 ? value + 32 : value;
+    }
+    expandedLength += len + 1;
+    pos += len + 1;
+  }
+  return null;
+}
+function dnsRRsetKey(ownerKey, rrClass, type) {
+  return ownerKey + String.fromCharCode(
+    (rrClass >>> 8) & 0xff, rrClass & 0xff, (type >>> 8) & 0xff, type & 0xff
+  );
+}
 // Cache hits re-walk the stored packet to age its TTLs. Every packet reaches either cache
 // only after relay() has fully validated it, and an L2 read revalidates it before use, so
 // this pass only needs record boundaries: it skips RDATA revalidation and allocates no
 // name-offset set, which matters because it runs on every cache hit.
 // Callers pass only messages that relay(), lookupEdgeCache() or the L1 cache have already validated,
-// so the message always holds at least a full DNS header.
-function patchDNSResponseForAge(responseBuffer, queryID, ageSeconds, queryBytes) {
+// so the message always holds at least a full DNS header. ageMs is the exact non-negative elapsed age.
+function patchDNSResponseForAge(responseBuffer, queryID, ageMs, queryBytes) {
   const copy = new Uint8Array(responseBuffer).slice();
   copy[0] = (queryID >> 8) & 0xff;
   copy[1] = queryID & 0xff;
   if (queryBytes) restoreQuestionCase(copy, queryBytes);
-  // Normalize RFC 2181 top-bit TTLs even for a fresh MISS or a same-second hit. Callers pass a whole,
-  // non-negative age (ageSecondsSince() or 0), so it is used as given.
+  // Normalize RFC 2181 top-bit TTLs even for a fresh MISS or cache hit. Round the remaining TTL
+  // down from milliseconds so a fractional second can never extend the upstream's advertised lifetime.
   const qdcount = (copy[4] << 8) | copy[5];
   const ancount = (copy[6] << 8) | copy[7];
   const nscount = (copy[8] << 8) | copy[9];
   const arcount = (copy[10] << 8) | copy[11];
+  const authorityEnd = ancount + nscount;
   let offset = DNS_HEADER_BYTES;
   for (let i = 0; i < qdcount; i++) {
     offset = skipDNSName(copy, offset);
     if (offset < 0 || offset + 4 > copy.length) return copy.buffer;
     offset += 4;
   }
-  const rrTotal = ancount + nscount + arcount;
+
+  // Discover the negative TTL before patching the records: NSEC/NSEC3 proofs and their
+  // signatures can appear before or after the SOA in the authority section.
+  const rrStart = offset;
+  let negativeTTL = Infinity;
+  const negativeRRsetTTLs = nscount > 0 ? new Map() : null;
+  // Canonical owner key of each authority record, filled by the discovery pass (null when the record
+  // names no RRset) and read back by the replay pass, so each owner name is walked once per hit.
+  const authorityOwnerKeys = nscount > 0 ? new Array(nscount) : null;
+  // Most positive answers have no authority records. Skip the discovery pass entirely in that
+  // common case; only authority data can introduce the SOA-backed negative TTL cap.
+  if (nscount > 0) {
+    let scanOffset = rrStart;
+    for (let i = 0; i < authorityEnd; i++) {
+      const nameEnd = skipDNSName(copy, scanOffset);
+      if (nameEnd < 0 || nameEnd + 10 > copy.length) return copy.buffer;
+      const type = (copy[nameEnd] << 8) | copy[nameEnd + 1];
+      const rrClass = (copy[nameEnd + 2] << 8) | copy[nameEnd + 3];
+      const ttl = effectiveTTL(readUint32(copy, nameEnd + 4));
+      const rdataOffset = nameEnd + 10;
+      const rdEnd = rdataOffset + ((copy[nameEnd + 8] << 8) | copy[nameEnd + 9]);
+      if (rdEnd > copy.length) return copy.buffer;
+      if (i >= ancount) {
+        let coveredType = 0;
+        if ((type === 24 || type === 46) && rdEnd - rdataOffset >= 2) {
+          coveredType = (copy[rdataOffset] << 8) | copy[rdataOffset + 1];
+        }
+        const rrsetType = type === 6 || type === 47 || type === 50
+          ? type
+          : ((type === 24 || type === 46) && (coveredType === 6 || coveredType === 47 || coveredType === 50)
+            ? coveredType
+            : 0);
+        if (type === 6) {
+          // Validated SOA RDATA ends in the 32-bit MINIMUM field.
+          const minimum = effectiveTTL(readUint32(copy, rdEnd - 4));
+          negativeTTL = Math.min(negativeTTL, ttl, minimum);
+        }
+        if (rrsetType !== 0) {
+          const ownerKey = canonicalDNSNameKey(copy, scanOffset);
+          authorityOwnerKeys[i - ancount] = ownerKey;
+          if (ownerKey !== null) {
+            const key = dnsRRsetKey(ownerKey, rrClass, rrsetType);
+            // RFC 4034 requires each RRSIG TTL to match its covered RRset. If malformed
+            // input disagrees, use the shortest observed TTL for the RRset and all signatures.
+            const candidateTTL = type === 6
+              ? Math.min(ttl, effectiveTTL(readUint32(copy, rdEnd - 4)))
+              : ttl;
+            const priorTTL = negativeRRsetTTLs.get(key);
+            if (priorTTL === undefined || candidateTTL < priorTTL) {
+              negativeRRsetTTLs.set(key, candidateTTL);
+            }
+          }
+        }
+      }
+      scanOffset = rdEnd;
+    }
+  }
+
+  const rrTotal = authorityEnd + arcount;
+  offset = rrStart;
   for (let i = 0; i < rrTotal; i++) {
     const nameEnd = skipDNSName(copy, offset);
     if (nameEnd < 0 || nameEnd + 10 > copy.length) return copy.buffer;
     const type = (copy[nameEnd] << 8) | copy[nameEnd + 1];
-    const rdEnd = nameEnd + 10 + ((copy[nameEnd + 8] << 8) | copy[nameEnd + 9]);
+    const rdLength = (copy[nameEnd + 8] << 8) | copy[nameEnd + 9];
+    const rdataOffset = nameEnd + 10;
+    const rdEnd = rdataOffset + rdLength;
     if (rdEnd > copy.length) return copy.buffer;
     if (type !== 41) {
-      const remaining = Math.max(0, effectiveTTL(readUint32(copy, nameEnd + 4)) - ageSeconds);
-      writeUint32(copy, nameEnd + 4, remaining);
+      let ttl = effectiveTTL(readUint32(copy, nameEnd + 4));
+      const inAuthority = i >= ancount && i < authorityEnd;
+      if (inAuthority && negativeTTL !== Infinity) {
+        let rrsetType = 0;
+        if (type === 6 || type === 47 || type === 50) {
+          rrsetType = type;
+          if (type === 6) {
+            // RFC 2308: an authority SOA carries min(SOA RR TTL, SOA.MINIMUM).
+            ttl = Math.min(ttl, effectiveTTL(readUint32(copy, rdEnd - 4)));
+          } else {
+            // RFC 9077: returned NSEC and NSEC3 proof TTLs MUST use the SOA negative
+            // lifetime bound, or aggressive denial can outlive the SOA-backed denial.
+            ttl = Math.min(ttl, negativeTTL);
+          }
+        } else if ((type === 24 || type === 46) && rdLength >= 2) {
+          const coveredType = (copy[rdataOffset] << 8) | copy[rdataOffset + 1];
+          if (coveredType === 6 || coveredType === 47 || coveredType === 50) {
+            // SIG/RRSIG TTLs are paired by owner, class and covered type, not merely by
+            // the global SOA cap: one owner can have NSEC and NSEC3 signatures with
+            // different TTLs. An orphan signature still receives the SOA safety bound.
+            rrsetType = coveredType;
+            ttl = Math.min(ttl, negativeTTL);
+          }
+        }
+        if (rrsetType !== 0) {
+          const ownerKey = authorityOwnerKeys[i - ancount];
+          if (ownerKey !== null) {
+            const rrsetTTL = negativeRRsetTTLs?.get(
+              dnsRRsetKey(ownerKey, (copy[nameEnd + 2] << 8) | copy[nameEnd + 3], rrsetType)
+            );
+            if (rrsetTTL !== undefined) ttl = Math.min(ttl, rrsetTTL);
+          }
+        }
+      }
+      writeUint32(copy, nameEnd + 4, remainingTTLSeconds(ttl, ageMs));
     }
     offset = rdEnd;
   }
@@ -1580,14 +1732,14 @@ async function lookupEdgeCache(key, queryID, origin, queryBytes, signal = null) 
     const analysis = validateDNSResponse(body, 0, queryBytes);
     if (!analysis.ok) return null;
     if (analysis.cacheTTL <= 0 || ttlSeconds > analysis.cacheTTL) return null;
-    const ageSeconds = ageSecondsSince(storedAt);
-    if (ageSeconds >= ttlSeconds) return null;
+    const ageMs = ageMillisecondsSince(storedAt);
+    if (ageMs >= ttlSeconds * 1000) return null;
     return {
       body,
       storedAt,
       ttlSeconds,
-      ageSeconds,
-      responseBody: patchDNSResponseForAge(body, queryID, ageSeconds, queryBytes)
+      ageMs,
+      responseBody: patchDNSResponseForAge(body, queryID, ageMs, queryBytes)
     };
   } catch (_) {
     return null;
@@ -1595,13 +1747,17 @@ async function lookupEdgeCache(key, queryID, origin, queryBytes, signal = null) 
 }
 async function putEdgeCache(key, body, ttlSeconds, storedAt, origin) {
   try {
+    // Cache API max-age starts at write time, while the DNS TTL started with the upstream race.
+    // Round the exact remaining milliseconds down so s-maxage cannot outlive the DNS TTL.
+    const remainingTTL = remainingTTLSeconds(ttlSeconds, ageMillisecondsSince(storedAt));
+    if (remainingTTL <= 0) return;
     const cache = caches.default;
     const cacheKey = makeEdgeCacheRequest(origin, key);
     const response = new Response(body, {
       status: 200,
       headers: {
         'content-type': DNS_MEDIA_TYPE,
-        'cache-control': `public, s-maxage=${ttlSeconds}`,
+        'cache-control': `public, s-maxage=${remainingTTL}`,
         'x-doh-stored-at': String(storedAt),
         'x-doh-ttl': String(ttlSeconds)
       }
@@ -1818,6 +1974,7 @@ export const __internals = {
   resolveWithParallelRace,
   isBetterDegraded,
   RESOLVER_NODES,
+  createResolverNode,
   relay,
   getCache,
   setCache,
@@ -1915,39 +2072,39 @@ function serializeForScript(value) {
 }
 
 const DASHBOARD_I18N = {
-    en: {
-        pageTitle: 'Secure DNS over HTTPS (DoH) Pro', main: 'Secure DNS over HTTPS', sub: 'Edge Resolve Network • Parallel DoH Resolution',
-        urlL: 'Endpoint URL', cpT: 'COPY ENDPOINT', copied: 'LINK CAPTURED!', tabsLabel: 'Browser setup options', tabC: 'Chrome / Brave / Edge', tabF: 'Firefox', tabM: 'Android / iOS',
-        cH: 'Setup for Chromium Browsers', cL: '<p>1. Open Browser <b>Settings</b> and type "DNS" in the search box.</p><p>2. Select <b>Security</b> &gt; Scroll to <b>Use Secure DNS</b>.</p><p>3. Choose <b>"With Custom"</b> provider.</p><p>4. Paste your DoH endpoint URL from the copy-box above.</p><p>5. Test by visiting a DNS-restricted website.</p>',
-        fH: 'Setup for Firefox', fL: '<p>1. Open Firefox <code>Settings</code> and scroll down to <b>Network Settings</b>.</p><p>2. Click <b>Settings...</b> and check <b>"Enable DNS over HTTPS"</b> at the bottom.</p><p>3. Set provider to <b>Custom</b> and paste your unique URL.</p><p>4. Select <b>"Max Protection"</b> for stronger browser-level DNS privacy.</p>',
-        mH: 'Android / iOS Logic', mD: 'This resolver is a DoH (HTTPS-based) service, which modern phones handle differently than system-wide settings.',
-        mL: '<p><b>A) For Mobile Browsers:</b> Open Browser settings (Chrome/Firefox/Edge) on your phone and follow the desktop steps. <b>This is the best and fastest way.</b></p><p><b>B) For System-wide Apps:</b> We recommend using <b>RethinkDNS</b> or <b>Intra</b> apps. In these apps, set the DNS type to DoH and provide your unique DoH endpoint link.</p>',
-        whyH: 'Why Browser-level DoH First? (Crucial Tip)',
-        whyT: '<p>Browsers (Chrome, Edge, Firefox) have their own built-in DoH clients. They work with this Port 443 endpoint, so browser setup is the simplest and most reliable route.</p><p><b>System-wide settings vary:</b> the Private DNS option on Android expects a DoT hostname on Port 853, not an <code>https://</code> URL. Windows 11 and Apple devices can also use DoH, through a DoH template or a configuration profile, but those setups are more advanced.</p>',
-        curL: 'ENGLISH'
-    },
-    fa: {
-        pageTitle: 'سرویس امن DNS بر روی HTTPS (DoH) Pro', main: 'سرویس امن DNS بر روی HTTPS', sub: 'پاسخگویی همزمان با سه سرور DNS و انتخاب اولین پاسخ معتبر',
-        urlL: 'آدرس مستقیم سرور شما (DoH)', cpT: 'کپی آدرس هوشمند', copied: 'لینک کپی شد!', tabsLabel: 'گزینه‌های راه‌اندازی مرورگر', tabC: 'خانواده کروم', tabF: 'فایرفاکس', tabM: 'اندروید / آیفون',
-        cH: 'تنظیمات در کروم، اج و بریو', cL: '<p>۱. در تنظیمات مرورگر کلمه DNS را جستجو کنید.</p><p>۲. وارد بخش Security شوید.</p><p>۳. گزینه «Use Secure DNS» را انتخاب کنید.</p><p>۴. آدرس سرور را در فیلد Custom وارد کنید.</p><p>۵. با جستجوی یک سایت محدود، نتیجه را تست کنید.</p>',
-        fH: 'تنظیمات در مرورگر فایرفاکس', fL: '<p>۱. در فایرفاکس وارد Settings شوید و DNS over HTTPS را جستجو کنید.</p><p>۲. گزینه Custom را انتخاب کنید.</p><p>۳. URL سرویس DoH را وارد کنید.</p><p>۴. برای حداکثر محافظت، گزینه Max Protection را فعال کنید.</p>',
-        mH: 'استراتژی راه‌اندازی در موبایل', mD: 'اندروید برای Private DNS معمولاً hostname از نوع DoT می‌خواهد؛ برای این سرویس DoH، بهترین روش در مرورگر است:',
-        mL: '<p><b>داخل مرورگر:</b> بهترین راه تنظیم مستقیم در بخش Secure DNS کروم یا فایرفاکس است.</p><p><b>برای اپ‌ها:</b> از اپ‌های <b>Intra</b> یا <b>RethinkDNS</b> کمک بگیرید و نوع DNS را DoH تنظیم کنید.</p>',
-        whyH: 'چرا ابتدا در مرورگر؟',
-        whyT: '<p>مرورگرهای Chrome، Edge و Firefox کلاینت DoH داخلی دارند و با این آدرس روی Port 443 کار می‌کنند؛ بنابراین ساده‌ترین و مطمئن‌ترین راه، تنظیم در مرورگر است.</p><p><b>تنظیمات سیستمی فرق دارند:</b> گزینه Private DNS در اندروید معمولاً hostname از نوع DoT روی پورت ۸۵۳ می‌خواهد و آدرس کامل https:// را نمی‌پذیرد. ویندوز ۱۱ و دستگاه‌های اپل هم می‌توانند از DoH استفاده کنند، اما با قالب DoH یا پروفایل تنظیمات، که روش‌های پیشرفته‌تری هستند.</p>',
-        curL: 'فارسی (FA)'
-    },
-    zh: {
-        pageTitle: 'Secure DoH 安全加密中心', main: 'Secure DoH 安全加密中心', sub: '基于边缘节点的三路并行 DNS 解析',
-        urlL: 'DoH 配置终端', cpT: '复制配置地址', copied: '已复制!', tabsLabel: '浏览器设置选项', tabC: 'Chromium 引擎', tabF: 'Firefox 火狐', tabM: '安卓与 iOS',
-        cH: 'Chromium 浏览器设置', cL: '<p>1. 进入浏览器“设置”，搜索“安全 DNS”。</p><p>2. 进入“使用安全 DNS”选项。</p><p>3. 选择“自定义 (Custom)”。</p><p>4. 把当前 Worker 的 URL 粘贴进去。</p><p>5. 访问被拦截的网站做功能验证。</p>',
-        fH: '火狐浏览器配置指南', fL: '<p>1. 在火狐“设置”中搜索 DNS over HTTPS。</p><p>2. 选择“自定义提供商”。</p><p>3. 输入 DoH 服务地址。</p><p>4. 选择“Max Protection”提升增强隐私。</p>',
-        mH: '移动端解析说明', mD: '安卓的 Private DNS 通常需要 DoT 主机名；若要使用此 DoH 服务器，请参考以下方式：',
-        mL: '<p><b>浏览器设置：</b> 直接在安卓或苹果手机的浏览器中配置最稳定。</p><p><b>应用设置：</b> 推荐使用 <b>Intra</b> 或 <b>RethinkDNS</b>，并将 DNS 类型切换为 DoH。</p>',
-        whyH: '为什么建议先在浏览器配置?',
-        whyT: '<p>Chromium 系列浏览器和 Firefox 内置了自己的 DoH 客户端，可直接使用本项目基于 <b>Port 443</b> 的地址，因此浏览器端配置最简单、最可靠。</p><p><b>系统级设置各不相同：</b> 安卓的 Private DNS 选项需要 <b>DoT / 853 端口</b> 的主机名，而不接受完整 HTTPS 地址。Windows 11 与苹果设备也能通过 DoH 模板或描述文件使用 DoH，但设置较为复杂。</p>',
-        curL: '简体中文'
-    }
+  en: {
+      pageTitle: 'Secure DNS over HTTPS (DoH) Pro', main: 'Secure DNS over HTTPS', sub: 'Edge Resolve Network • Parallel DoH Resolution',
+      urlL: 'Endpoint URL', cpT: 'COPY ENDPOINT', copied: 'LINK CAPTURED!', tabsLabel: 'Browser setup options', tabC: 'Chrome / Brave / Edge', tabF: 'Firefox', tabM: 'Android / iOS',
+      cH: 'Setup for Chromium Browsers', cL: '<p>1. Open Browser <b>Settings</b> and type "DNS" in the search box.</p><p>2. Select <b>Security</b> &gt; Scroll to <b>Use Secure DNS</b>.</p><p>3. Choose <b>"With Custom"</b> provider.</p><p>4. Paste your DoH endpoint URL from the copy-box above.</p><p>5. Test by visiting a DNS-restricted website.</p>',
+      fH: 'Setup for Firefox', fL: '<p>1. Open Firefox <code>Settings</code> and scroll down to <b>Network Settings</b>.</p><p>2. Click <b>Settings...</b> and check <b>"Enable DNS over HTTPS"</b> at the bottom.</p><p>3. Set provider to <b>Custom</b> and paste your unique URL.</p><p>4. Select <b>"Max Protection"</b> for stronger browser-level DNS privacy.</p>',
+      mH: 'Android / iOS Logic', mD: 'This resolver is a DoH (HTTPS-based) service, which modern phones handle differently than system-wide settings.',
+      mL: '<p><b>A) For Mobile Browsers:</b> Open Browser settings (Chrome/Firefox/Edge) on your phone and follow the desktop steps. <b>This is the best and fastest way.</b></p><p><b>B) For System-wide Apps:</b> We recommend using <b>RethinkDNS</b> or <b>Intra</b> apps. In these apps, set the DNS type to DoH and provide your unique DoH endpoint link.</p>',
+      whyH: 'Why Browser-level DoH First? (Crucial Tip)',
+      whyT: '<p>Browsers (Chrome, Edge, Firefox) have their own built-in DoH clients. They work with this Port 443 endpoint, so browser setup is the simplest and most reliable route.</p><p><b>System-wide settings vary:</b> the Private DNS option on Android expects a DoT hostname on Port 853, not an <code>https://</code> URL. Windows 11 and Apple devices can also use DoH, through a DoH template or a configuration profile, but those setups are more advanced.</p>',
+      curL: 'ENGLISH'
+  },
+  fa: {
+      pageTitle: 'سرویس امن DNS بر روی HTTPS (DoH) Pro', main: 'سرویس امن DNS بر روی HTTPS', sub: 'پاسخگویی همزمان با سه سرور DNS و انتخاب اولین پاسخ معتبر',
+      urlL: 'آدرس مستقیم سرور شما (DoH)', cpT: 'کپی آدرس هوشمند', copied: 'لینک کپی شد!', tabsLabel: 'گزینه‌های راه‌اندازی مرورگر', tabC: 'خانواده کروم', tabF: 'فایرفاکس', tabM: 'اندروید / آیفون',
+      cH: 'تنظیمات در کروم، اج و بریو', cL: '<p>۱. در تنظیمات مرورگر کلمه DNS را جستجو کنید.</p><p>۲. وارد بخش Security شوید.</p><p>۳. گزینه «Use Secure DNS» را انتخاب کنید.</p><p>۴. آدرس سرور را در فیلد Custom وارد کنید.</p><p>۵. با جستجوی یک سایت محدود، نتیجه را تست کنید.</p>',
+      fH: 'تنظیمات در مرورگر فایرفاکس', fL: '<p>۱. در فایرفاکس وارد Settings شوید و DNS over HTTPS را جستجو کنید.</p><p>۲. گزینه Custom را انتخاب کنید.</p><p>۳. URL سرویس DoH را وارد کنید.</p><p>۴. برای حداکثر محافظت، گزینه Max Protection را فعال کنید.</p>',
+      mH: 'استراتژی راه‌اندازی در موبایل', mD: 'اندروید برای Private DNS معمولاً hostname از نوع DoT می‌خواهد؛ برای این سرویس DoH، بهترین روش در مرورگر است:',
+      mL: '<p><b>داخل مرورگر:</b> بهترین راه تنظیم مستقیم در بخش Secure DNS کروم یا فایرفاکس است.</p><p><b>برای اپ‌ها:</b> از اپ‌های <b>Intra</b> یا <b>RethinkDNS</b> کمک بگیرید و نوع DNS را DoH تنظیم کنید.</p>',
+      whyH: 'چرا ابتدا در مرورگر؟',
+      whyT: '<p>مرورگرهای Chrome، Edge و Firefox کلاینت DoH داخلی دارند و با این آدرس روی Port 443 کار می‌کنند؛ بنابراین ساده‌ترین و مطمئن‌ترین راه، تنظیم در مرورگر است.</p><p><b>تنظیمات سیستمی فرق دارند:</b> گزینه Private DNS در اندروید معمولاً hostname از نوع DoT روی پورت ۸۵۳ می‌خواهد و آدرس کامل https:// را نمی‌پذیرد. ویندوز ۱۱ و دستگاه‌های اپل هم می‌توانند از DoH استفاده کنند، اما با قالب DoH یا پروفایل تنظیمات، که روش‌های پیشرفته‌تری هستند.</p>',
+      curL: 'فارسی (FA)'
+  },
+  zh: {
+      pageTitle: 'Secure DoH 安全加密中心', main: 'Secure DoH 安全加密中心', sub: '基于边缘节点的三路并行 DNS 解析',
+      urlL: 'DoH 配置终端', cpT: '复制配置地址', copied: '已复制!', tabsLabel: '浏览器设置选项', tabC: 'Chromium 引擎', tabF: 'Firefox 火狐', tabM: '安卓与 iOS',
+      cH: 'Chromium 浏览器设置', cL: '<p>1. 进入浏览器“设置”，搜索“安全 DNS”。</p><p>2. 进入“使用安全 DNS”选项。</p><p>3. 选择“自定义 (Custom)”。</p><p>4. 把当前 Worker 的 URL 粘贴进去。</p><p>5. 访问被拦截的网站做功能验证。</p>',
+      fH: '火狐浏览器配置指南', fL: '<p>1. 在火狐“设置”中搜索 DNS over HTTPS。</p><p>2. 选择“自定义提供商”。</p><p>3. 输入 DoH 服务地址。</p><p>4. 选择“Max Protection”提升增强隐私。</p>',
+      mH: '移动端解析说明', mD: '安卓的 Private DNS 通常需要 DoT 主机名；若要使用此 DoH 服务器，请参考以下方式：',
+      mL: '<p><b>浏览器设置：</b> 直接在安卓或苹果手机的浏览器中配置最稳定。</p><p><b>应用设置：</b> 推荐使用 <b>Intra</b> 或 <b>RethinkDNS</b>，并将 DNS 类型切换为 DoH。</p>',
+      whyH: '为什么建议先在浏览器配置?',
+      whyT: '<p>Chromium 系列浏览器和 Firefox 内置了自己的 DoH 客户端，可直接使用本项目基于 <b>Port 443</b> 的地址，因此浏览器端配置最简单、最可靠。</p><p><b>系统级设置各不相同：</b> 安卓的 Private DNS 选项需要 <b>DoT / 853 端口</b> 的主机名，而不接受完整 HTTPS 地址。Windows 11 与苹果设备也能通过 DoH 模板或描述文件使用 DoH，但设置较为复杂。</p>',
+      curL: '简体中文'
+  }
 };
 
 const UI_SCRIPT = `
